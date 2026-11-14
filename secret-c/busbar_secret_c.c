@@ -69,7 +69,10 @@
 #define STR(s) { (const uint8_t *)(s), sizeof(s) - 1 }
 #define TEXT_(x) #x
 #define TEXT(x) TEXT_(x)
-
+/* The length of a string literal or char array; a pointer does not compile (negative bit-field). */
+#define IS_POINTER(x) __builtin_types_compatible_p(__typeof__(x), __typeof__(&(x)[0]))
+#define TEXT_LEN(text)                                                                             \
+    (sizeof(text) - 1 + 0 * sizeof(struct { int array : IS_POINTER(text) ? -1 : 1; }))
 
 #define SETTINGS_CAP 8192
 #define MATERIAL_CAP 1024
@@ -207,21 +210,21 @@ static size_t lend(uint8_t *buf, size_t cap, const char *text) {
 
 
 static void input_field(void *to, size_t width, const void *in, size_t size, size_t offset) {
-    size_t k;
-    uint8_t *dst = to;
-    const uint8_t *src = in;
     if (offset > size || width > size - offset) {
         return;
     }
-    for (k = 0; k < width; k++) {
-        dst[k] = src[offset + k];
-    }
+    __builtin_memcpy(to, (const uint8_t *)in + offset, width);
 }
 
 
 
 static bb_mech_Blob input_blob(const void *in, size_t size, size_t offset) {
     bb_mech_Blob b = { 0 };
+    /* A Blob given whole is read in one copy; a cut one field by field, as before. */
+    if (offset <= size && sizeof b <= size - offset) {
+        __builtin_memcpy(&b, (const uint8_t *)in + offset, sizeof b);
+        return b;
+    }
     input_field(&b.ptr, sizeof b.ptr, in, size, offset + offsetof(bb_mech_Blob, ptr));
     input_field(&b.len, sizeof b.len, in, size, offset + offsetof(bb_mech_Blob, len));
     input_field(&b.fmt, sizeof b.fmt, in, size, offset + offsetof(bb_mech_Blob, fmt));
@@ -237,9 +240,12 @@ struct cursor {
 };
 
 static void ws(struct cursor *c) {
-    while (c->p < c->end && (*c->p == ' ' || *c->p == '\t' || *c->p == '\n' || *c->p == '\r')) {
-        c->p++;
+    const uint8_t *p = c->p;
+    /* Every JSON whitespace byte is at most ' ', so most bytes are judged by the first test. */
+    while (p < c->end && *p <= ' ' && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) {
+        p++;
     }
+    c->p = p;
 }
 
 
@@ -311,15 +317,54 @@ static int utf8_in(struct cursor *c, volatile struct string_scratch *s, size_t *
     return 1;
 }
 
-static int string_in(struct cursor *c, uint8_t *out, size_t cap, size_t *len,
-                     volatile struct string_scratch *s) {
-    size_t n = 0;
-    if (c->p >= c->end || *c->p != '"') {
-        return 0;
+/* PLAIN[b] is 1 for a byte that is its own decoding inside a JSON string: printable ASCII except
+ * '"' and '\\'. */
+static const uint8_t PLAIN[256] = {
+    /* 0x20 */ [0x20] = 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    /* 0x30 */ 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    /* 0x40 */ 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    /* 0x50 */ 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1,
+    /* 0x60 */ 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    /* 0x70 */ 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+};
+
+/* A run of plain bytes needs no decoding: it is counted, or copied into out, straight from the
+ * input. No byte is held in a local, so none is left on the stack; the volatile scratch below is
+ * kept for the bytes that do need decoding. As a byte-at-a-time copy would, it fills out to cap
+ * and answers 0 when the run does not fit. */
+static int plain_run(struct cursor *c, uint8_t *out, size_t cap, size_t *n) {
+    const uint8_t *p = c->p, *end = c->end;
+    size_t run, room;
+    while (p < end && PLAIN[*p]) {
+        p++;
     }
-    c->p++;
+    run = (size_t)(p - c->p);
+    if (out != 0) {
+        room = cap > *n ? cap - *n : 0;
+        if (run > room) {
+            __builtin_memcpy(out + *n, c->p, room);
+            c->p += room;
+            *n += room;
+            return 0;
+        }
+        __builtin_memcpy(out + *n, c->p, run);
+    }
+    c->p = p;
+    *n += run;
+    return 1;
+}
+
+/* Decodes the rest of a string whose opening quote and first n bytes string() has consumed. */
+static int string_in(struct cursor *c, uint8_t *out, size_t cap, size_t *len, size_t n,
+                     volatile struct string_scratch *s) {
     while (c->p < c->end) {
         size_t k, m;
+        if (!plain_run(c, out, cap, &n)) {
+            return 0;
+        }
+        if (c->p >= c->end) {
+            return 0;
+        }
         s->b = *c->p++;
         if (s->b == '"') {
             *len = n;
@@ -427,17 +472,36 @@ static int string_in(struct cursor *c, uint8_t *out, size_t cap, size_t *len,
 
 
 static int string(struct cursor *c, uint8_t *out, size_t cap, size_t *len) {
-    volatile struct string_scratch scratch = { 0 };
-    int r = string_in(c, out, cap, len, &scratch);
-    zero((volatile uint8_t *)&scratch, sizeof scratch);
+    size_t n = 0;
+    int r;
+    if (c->p >= c->end || *c->p != '"') {
+        return 0;
+    }
+    c->p++;
+    /* Most strings are plain bytes to the closing quote: no scratch to set up or wipe. */
+    if (!plain_run(c, out, cap, &n)) {
+        return 0;
+    }
+    if (c->p < c->end && *c->p == '"') {
+        c->p++;
+        *len = n;
+        return 1;
+    }
+    {
+        volatile struct string_scratch scratch = { 0 };
+        r = string_in(c, out, cap, len, n, &scratch);
+        zero((volatile uint8_t *)&scratch, sizeof scratch);
 #ifdef BUSBAR_SECRET_C_UNIT
-    record_cleared_scratch((const volatile uint8_t *)&scratch, sizeof scratch);
+        record_cleared_scratch((const volatile uint8_t *)&scratch, sizeof scratch);
 #endif
+    }
     return r;
 }
 
-static int literal(struct cursor *c, const char *word) {
-    size_t n = length(word), k;
+#define literal(c, word) literal_n(c, word, TEXT_LEN(word))
+
+static int literal_n(struct cursor *c, const char *word, size_t n) {
+    size_t k;
     if ((size_t)(c->end - c->p) < n) {
         return 0;
     }
@@ -577,7 +641,10 @@ static int one_object(const uint8_t *ptr, size_t len) {
 
 
 
-static int key_is(struct cursor *c, const uint8_t *want, size_t want_len) {
+/* A key with an escape or a non-ASCII byte is decoded into a buffer and compared; kept out of
+ * key_is() so the plain-key path does not reserve the buffer's 1 KiB of stack. */
+__attribute__((noinline)) static int key_is_decoded(struct cursor *c, const uint8_t *want,
+                                                    size_t want_len) {
     uint8_t key[MATERIAL_CAP];
     size_t n;
     struct cursor probe = *c;
@@ -600,13 +667,36 @@ static int key_is(struct cursor *c, const uint8_t *want, size_t want_len) {
     return 1;
 }
 
-/* The walkers below (member, named_before, values_refusal, settings_refusal, only_member) run only
- * over text one_object() accepted whole, so they step over ':' ',' '{' '}' without re-checking. */
-static int member(struct cursor *c, const char *want_text, const uint8_t *want, size_t want_len) {
-    if (want_text != 0) {
-        want = (const uint8_t *)want_text;
-        want_len = length(want_text);
+static int key_is(struct cursor *c, const uint8_t *want, size_t want_len) {
+    struct cursor probe = *c;
+    size_t n = 0;
+    const uint8_t *from;
+    if (probe.p >= probe.end || *probe.p != '"') {
+        return key_is_decoded(c, want, want_len);
     }
+    /* A key of plain bytes is its own decoding: compare it in place, with no copy. */
+    probe.p++;
+    from = probe.p;
+    plain_run(&probe, 0, 0, &n);
+    if (probe.p >= probe.end || *probe.p != '"') {
+        return key_is_decoded(c, want, want_len);
+    }
+    c->p = probe.p + 1;
+    if (n != want_len) {
+        return 0;
+    }
+    while (n--) {
+        if (from[n] != want[n]) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* The walkers below (member, named_before, values_refusal, settings_refusal, reference_name) run
+ * only over text one_object() accepted whole, so they step over ':' ',' '{' '}' without
+ * re-checking. */
+static int member(struct cursor *c, const uint8_t *want, size_t want_len) {
     ws(c);
     if (c->p < c->end && *c->p == '}') {
         return 0;
@@ -663,24 +753,22 @@ static const char BAD_REFERENCE_OBJECT[] =
 
 
 
+/* Every name before upto already passed values_refusal(), so each decodes within MATERIAL_CAP
+ * and key_is() judges it exactly as a decode-and-compare would. */
 static int named_before(const uint8_t *from, const uint8_t *upto, const uint8_t *end,
                         const uint8_t *name, size_t len) {
-    uint8_t seen[MATERIAL_CAP];
     struct cursor c;
-    size_t n, k;
     c.p = from;
     c.end = end;
     for (;;) {
+        int is;
         ws(&c);
-        if (c.p >= upto || !string(&c, seen, sizeof seen, &n)) {
+        if (c.p >= upto) {
             return 0;
         }
-        if (n == len) {
-            for (k = 0; k < n && seen[k] == name[k]; k++) {
-            }
-            if (k == n) {
-                return 1;
-            }
+        is = key_is(&c, name, len);
+        if (is != 0) {
+            return is > 0;
         }
         ws(&c);
         c.p++;
@@ -696,8 +784,28 @@ static int named_before(const uint8_t *from, const uint8_t *upto, const uint8_t 
 
 
 
+/* A three-probe Bloom filter over the names already read, so the exact (quadratic) named_before()
+ * rescan runs only for a name that may have been given before; the answer is the same either
+ * way. Names are not secret. */
+#define SEEN_BITS 8192
+
+static uint64_t name_hash(const uint8_t *name, size_t len) {
+    uint64_t h = 14695981039346656037u;
+    while (len--) {
+        h = (h ^ *name++) * 1099511628211u;
+    }
+    /* FNV alone leaves names that differ in a last digit in nearby bits: finish with fmix64. */
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdu;
+    h ^= h >> 33;
+    h *= 0xc4ceb9fe1a85ec53u;
+    h ^= h >> 33;
+    return h;
+}
+
 static const char *values_refusal(struct cursor *c) {
     const uint8_t *first;
+    uint64_t seen[SEEN_BITS / 64] = { 0 };
     c->p++;
     ws(c);
     if (c->p < c->end && *c->p == '}') {
@@ -718,8 +826,20 @@ static const char *values_refusal(struct cursor *c) {
         if (n == 0) {
             return EMPTY_NAME;
         }
-        if (named_before(first, at, c->end, name, n)) {
-            return NAME_TWICE;
+        {
+            uint64_t h = name_hash(name, n);
+            int probe, maybe = 1;
+            for (probe = 0; probe < 3; probe++) {
+                size_t bit = (size_t)(h >> (13 * probe)) % SEEN_BITS;
+                uint64_t mask = (uint64_t)1 << (bit % 64);
+                if ((seen[bit / 64] & mask) == 0) {
+                    maybe = 0;
+                    seen[bit / 64] |= mask;
+                }
+            }
+            if (maybe && named_before(first, at, c->end, name, n)) {
+                return NAME_TWICE;
+            }
         }
         ws(c);
         c->p++;
@@ -768,7 +888,7 @@ static const char *settings_refusal(const uint8_t *ptr, size_t len) {
     for (;;) {
         const char *why;
         ws(&c);
-        if (key_is(&c, (const uint8_t *)"values", length("values")) != 1) {
+        if (key_is(&c, (const uint8_t *)"values", sizeof "values" - 1) != 1) {
             return ONLY_VALUES;
         }
         if (seen) {
@@ -796,8 +916,13 @@ static const char *settings_refusal(const uint8_t *ptr, size_t len) {
 
 
 
-static int only_member(const uint8_t *ptr, size_t len, const char *want) {
-    int count = 0;
+/* One walk over a reference that one_object() accepted: where its first `name` value starts, and
+ * whether it has another key or a second `name`. The answer is the one the separate "is there a
+ * `name`" and "is `name` the only member" walks gave, in the same order of refusals. */
+enum reference_shape { REF_NAMED, REF_NO_NAME, REF_OTHER_KEY, REF_NAME_TWICE };
+
+static enum reference_shape reference_name(const uint8_t *ptr, size_t len, struct cursor *at) {
+    int count = 0, other = 0;
     struct cursor c;
     c.p = ptr;
     c.end = ptr + len;
@@ -805,26 +930,40 @@ static int only_member(const uint8_t *ptr, size_t len, const char *want) {
     c.p++;
     ws(&c);
     if (c.p < c.end && *c.p == '}') {
-        return 0;
+        return REF_NO_NAME;
     }
     for (;;) {
+        int is;
         ws(&c);
-        if (key_is(&c, (const uint8_t *)want, length(want)) != 1) {
-            return -1;
+        is = key_is(&c, (const uint8_t *)"name", sizeof "name" - 1);
+        if (is < 0) {
+            return count != 0 ? REF_OTHER_KEY : REF_NO_NAME;
         }
-        count++;
         ws(&c);
         c.p++;
+        ws(&c);
+        if (is == 0) {
+            other = 1;
+        } else if (count++ == 0) {
+            *at = c;
+        }
         if (!value(&c, 1)) {
-            return -1;
+            return count != 0 ? REF_OTHER_KEY : REF_NO_NAME;
         }
         ws(&c);
         if (c.p < c.end && *c.p == ',') {
             c.p++;
             continue;
         }
-        return count;
+        break;
     }
+    if (count == 0) {
+        return REF_NO_NAME;
+    }
+    if (other) {
+        return REF_OTHER_KEY;
+    }
+    return count == 1 ? REF_NAMED : REF_NAME_TWICE;
 }
 
 
@@ -865,13 +1004,15 @@ static int held(const void *inst) {
 
 static const char *keep(struct instance *s, const bb_mech_Blob *settings) {
     const char *why = settings_refusal(settings->ptr, settings->len);
-    size_t k;
     if (why != 0) {
         return why;
     }
-    zero(s->settings, sizeof s->settings);
-    for (k = 0; k < settings->len; k++) {
-        s->settings[k] = settings->ptr[k];
+    /* Past settings_len the buffer is always zero (it starts so, and every keep and close keeps it
+     * so), so overwriting the new length and wiping the old tail leaves the whole buffer as a full
+     * wipe and copy would, without storing all 8 KiB. */
+    __builtin_memcpy(s->settings, settings->ptr, settings->len);
+    if (s->settings_len > settings->len) {
+        zero(s->settings + settings->len, s->settings_len - settings->len);
     }
     s->settings_len = settings->len;
     return 0;
@@ -984,7 +1125,7 @@ static bb_mech_RawOutcome op_close_held(void *inst, const void *in, void *out) {
     }
     /* The host treats a FAULTed close as closed too, so the materials are wiped and the instance
      * closed before the out record is judged; a NULL or short out is still FAULT, written nothing. */
-    zero(THE_INSTANCE.settings, sizeof THE_INSTANCE.settings);
+    zero(THE_INSTANCE.settings, THE_INSTANCE.settings_len);
     THE_INSTANCE.settings_len = 0;
     THE_INSTANCE.open = 0;
     if (!ok) {
@@ -995,12 +1136,19 @@ static bb_mech_RawOutcome op_close_held(void *inst, const void *in, void *out) {
 
 
 
-static bb_mech_RawOutcome resolve_failed(bb_secret_ResolveOut *o, uint32_t kind, const char *text) {
+/* Every refusal text is a literal or a static array, so its length is known at compile time
+ * (a pointer would not compile). */
+#define resolve_failed(o, kind, text) resolve_failed_n(o, kind, text, TEXT_LEN(text))
+
+static bb_mech_RawOutcome resolve_failed_n(bb_secret_ResolveOut *o, uint32_t kind, const char *text,
+                                           size_t len) {
     o->secret.ptr = 0;
     o->secret.len = 0;
     o->error_kind = kind;
     o->needed = 0;
-    return say(&o->head, sizeof *o, BB_MECH_Outcome_Failed, text);
+    o->head.error.ptr = (const uint8_t *)text;
+    o->head.error.len = len;
+    return answer(&o->head, sizeof *o, BB_MECH_Outcome_Failed);
 }
 
 static bb_mech_RawOutcome op_resolve_held(void *inst, const void *in, void *out) {
@@ -1012,7 +1160,7 @@ static bb_mech_RawOutcome op_resolve_held(void *inst, const void *in, void *out)
     size_t secret_cap = 0;
     uint8_t name[MATERIAL_CAP];
     size_t name_len = 0, len = 0;
-    int members;
+    enum reference_shape shape;
     struct cursor c, probe;
     if (o == 0 || o->head.size < sizeof *o) {
         return (bb_mech_RawOutcome)BB_MECH_Outcome_Fault;
@@ -1041,19 +1189,15 @@ static bb_mech_RawOutcome op_resolve_held(void *inst, const void *in, void *out)
         return resolve_failed(o, BB_SECRET_ERROR_KIND_INVALID,
                               "secret settings are not a JSON object");
     }
-    c.p = settings.ptr;
-    c.end = settings.ptr + settings.len;
-    ws(&c);
-    c.p++;
-    if (!member(&c, "name", 0, 0)) {
+    shape = reference_name(settings.ptr, settings.len, &c);
+    if (shape == REF_NO_NAME) {
         return resolve_failed(o, BB_SECRET_ERROR_KIND_INVALID, MISSING_NAME);
     }
-    members = only_member(settings.ptr, settings.len, "name");
-    if (members < 0) {
+    if (shape == REF_OTHER_KEY) {
         return resolve_failed(o, BB_SECRET_ERROR_KIND_INVALID,
                               "c secret reference names only settings.name (fail-closed)");
     }
-    if (members != 1) {
+    if (shape == REF_NAME_TWICE) {
         return resolve_failed(o, BB_SECRET_ERROR_KIND_INVALID,
                               "c secret reference names settings.name once (fail-closed)");
     }
@@ -1074,11 +1218,11 @@ static bb_mech_RawOutcome op_resolve_held(void *inst, const void *in, void *out)
     c.end = s->settings + s->settings_len;
     ws(&c);
     c.p++;
-    if (!member(&c, "values", 0, 0)) {
+    if (!member(&c, (const uint8_t *)"values", sizeof "values" - 1)) {
         return resolve_failed(o, BB_SECRET_ERROR_KIND_INTERNAL, "resolve: the kept settings lost `values`");
     }
     c.p++;
-    if (!member(&c, 0, name, name_len)) {
+    if (!member(&c, name, name_len)) {
         return resolve_failed(o, BB_SECRET_ERROR_KIND_NOT_FOUND, NO_SUCH_NAME);
     }
 
@@ -1101,7 +1245,11 @@ static bb_mech_RawOutcome op_resolve_held(void *inst, const void *in, void *out)
         o->needed = len;
         return answer(&o->head, sizeof *o, BB_MECH_Outcome_Failed);
     }
-    if (!string(&c, secret_buf, secret_cap, &len)) {
+    if ((size_t)(probe.p - c.p) == len + 2) {
+        /* Every escape decodes shorter than it is written, so a material as long as its quoted
+         * text between the quotes has none: it is its own decoding, which the probe validated. */
+        __builtin_memcpy(secret_buf, c.p + 1, len);
+    } else if (!string(&c, secret_buf, secret_cap, &len)) {
         zero(secret_buf, secret_cap);
         return resolve_failed(o, BB_SECRET_ERROR_KIND_INTERNAL,
                               "resolve: the material did not decode into the host's buffer");
@@ -1197,6 +1345,11 @@ int busbar_secret_c_scratch_is_cleared(void) {
     return decoding_scratch_cleared;
 }
 
+
+int busbar_secret_c_plain_byte(unsigned b);
+int busbar_secret_c_plain_byte(unsigned b) {
+    return PLAIN[b & 0xFF];
+}
 
 const void *busbar_secret_c_instance(size_t *len);
 const void *busbar_secret_c_instance(size_t *len) {
