@@ -2053,6 +2053,161 @@ static void a_key_longer_than_any_name_is_an_extra_member(void) {
     close_instance(inst);
 }
 
+int busbar_secret_c_plain_byte(unsigned b);
+
+static void the_plain_byte_table_is_printable_ascii_but_quote_and_backslash(void) {
+    unsigned b;
+    for (b = 0; b < 256; b++) {
+        int want = b >= 0x20 && b < 0x80 && b != '"' && b != '\\';
+        CHECK(busbar_secret_c_plain_byte(b) == want, "byte 0x%02x: plain %d, want %d", b,
+              busbar_secret_c_plain_byte(b), want);
+    }
+}
+
+static int all_zero_from(const uint8_t *mem, size_t from, size_t to) {
+    for (; from < to; from++) {
+        if (mem[from] != 0) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static char long_settings[6000];
+
+static void the_kept_buffer_is_zero_past_its_settings(void) {
+    size_t len, n;
+    const uint8_t *mem;
+    void *inst;
+    n = (size_t)snprintf(long_settings, sizeof long_settings, "{\"values\": {\"db\": \"");
+    memset(long_settings + n, 'q', 1000);
+    n += 1000;
+    snprintf(long_settings + n, sizeof long_settings - n, "\", \"api\": \"k3y\"}}");
+    inst = open_instance(long_settings);
+    CHECK(inst != 0, "opens");
+    if (inst == 0) {
+        return;
+    }
+    mem = busbar_secret_c_instance(&len);
+    CHECK(len == strlen(long_settings) && all_zero_from(mem, len, 8192),
+          "open: the buffer past the settings is zero");
+    CHECK(refresh(inst, "{\"values\": {\"db\": \"s\"}}"), "a shorter refresh is accepted");
+    mem = busbar_secret_c_instance(&len);
+    CHECK(len == strlen("{\"values\": {\"db\": \"s\"}}") && all_zero_from(mem, len, 8192),
+          "refresh: the old tail is wiped, the whole buffer past the settings is zero");
+    CHECK(refresh(inst, long_settings), "a longer refresh is accepted");
+    mem = busbar_secret_c_instance(&len);
+    CHECK(len == strlen(long_settings) && all_zero_from(mem, len, 8192),
+          "a longer refresh leaves the buffer past it zero");
+    close_instance(inst);
+    mem = busbar_secret_c_instance(&len);
+    CHECK(len == 0 && all_zero_from(mem, 0, 8192), "close: the whole buffer is zero");
+}
+
+static char many_names[8300];
+
+static size_t many_names_text(size_t count, size_t again, int escaped) {
+    size_t n = (size_t)snprintf(many_names, sizeof many_names, "{\"values\":{");
+    size_t k;
+    for (k = 0; k < count; k++) {
+        n += (size_t)snprintf(many_names + n, sizeof many_names - n, "%s\"n%04u\":\"v\"",
+                              k ? "," : "", (unsigned)k);
+    }
+    if (again < count) {
+        n += (size_t)snprintf(many_names + n, sizeof many_names - n,
+                              escaped ? ",\"\\u006e%04u\":\"v\"" : ",\"n%04u\":\"v\"",
+                              (unsigned)again);
+    }
+    n += (size_t)snprintf(many_names + n, sizeof many_names - n, "}}");
+    return n;
+}
+
+static void a_name_given_twice_among_many_is_refused(void) {
+    static const size_t again[] = { 0, 1, 7, 100, 333, 598 };
+    char why[256];
+    size_t k;
+    many_names_text(599, 599, 0);
+    CHECK(validate(many_names, why, sizeof why), "599 distinct names validate: %s", why);
+    for (k = 0; k < sizeof again / sizeof again[0]; k++) {
+        int escaped;
+        for (escaped = 0; escaped < 2; escaped++) {
+            many_names_text(599, again[k], escaped);
+            CHECK(!validate(many_names, why, sizeof why) &&
+                      strcmp(why, "settings: a `values` name is given more than once") == 0,
+                  "name %u given again last (escaped %d) is refused: '%s'", (unsigned)again[k],
+                  escaped, why);
+        }
+    }
+}
+
+static void plain_and_escaped_materials_decode_alike(void) {
+    uint8_t buf[64];
+    char why[256];
+    bb_secret_ResolveOut out;
+    void *inst = open_instance(
+        "{\"values\": {\"raw\": \"k\xc3\xa9y \xf0\x9f\x92\xa9\", \"esc\": \"k\\u00e9y \\ud83d\\udca9\","
+        " \"tail\": \"abc\\n\", \"head\": \"\\tabc\"}}");
+    CHECK(inst != 0, "opens");
+    if (inst == 0) {
+        return;
+    }
+    memset(buf, 0xAA, sizeof buf);
+    out = resolve_into(inst, "{\"name\": \"raw\"}", buf, sizeof buf, why, sizeof why);
+    CHECK(out.head.outcome == BB_MECH_Outcome_Ready && out.secret.len == 9 &&
+              memcmp(buf, "k\xc3\xa9y \xf0\x9f\x92\xa9", 9) == 0 && buf[9] == 0xAA,
+          "raw UTF-8 is copied as written, and nothing past it: %s", why);
+    memset(buf, 0xAA, sizeof buf);
+    out = resolve_into(inst, "{\"name\": \"esc\"}", buf, sizeof buf, why, sizeof why);
+    CHECK(out.head.outcome == BB_MECH_Outcome_Ready && out.secret.len == 9 &&
+              memcmp(buf, "k\xc3\xa9y \xf0\x9f\x92\xa9", 9) == 0 && buf[9] == 0xAA,
+          "its escaped spelling decodes to the same bytes: %s", why);
+    out = resolve_into(inst, "{\"name\": \"tail\"}", buf, sizeof buf, why, sizeof why);
+    CHECK(out.head.outcome == BB_MECH_Outcome_Ready && out.secret.len == 4 &&
+              memcmp(buf, "abc\n", 4) == 0,
+          "an escape at the end decodes: %s", why);
+    out = resolve_into(inst, "{\"name\": \"head\"}", buf, sizeof buf, why, sizeof why);
+    CHECK(out.head.outcome == BB_MECH_Outcome_Ready && out.secret.len == 4 &&
+              memcmp(buf, "\tabc", 4) == 0,
+          "an escape at the start decodes: %s", why);
+    close_instance(inst);
+}
+
+static void reference_refusals_keep_their_order(void) {
+    static const struct {
+        const char *reference;
+        const char *why;
+    } cases[] = {
+        { "{\"x\": 1}", "missing or non-string `name` in secret reference settings" },
+        { "{\"x\": 1, \"name\": \"db\"}", "c secret reference names only settings.name (fail-closed)" },
+        { "{\"name\": \"db\", \"x\": 1, \"name\": \"db\"}",
+          "c secret reference names only settings.name (fail-closed)" },
+        { "{\"name\": \"db\", \"name\": \"db\", \"x\": 1}",
+          "c secret reference names only settings.name (fail-closed)" },
+        { "{\"name\": 1, \"name\": \"db\"}",
+          "c secret reference names settings.name once (fail-closed)" },
+        { "{\"n\\u0061me\": \"db\", \"name\": \"db\"}",
+          "c secret reference names settings.name once (fail-closed)" },
+        { "{\"x\": {\"name\": \"db\"}}", "missing or non-string `name` in secret reference settings" },
+    };
+    char why[256];
+    uint32_t kind;
+    size_t k;
+    void *inst = open_instance("{\"values\": {\"db\": \"s3cr3t\"}}");
+    CHECK(inst != 0, "opens");
+    if (inst == 0) {
+        return;
+    }
+    for (k = 0; k < sizeof cases / sizeof cases[0]; k++) {
+        CHECK(resolve(inst, cases[k].reference, &kind, why, sizeof why) == BB_MECH_Outcome_Failed &&
+                  kind == BB_SECRET_ERROR_KIND_INVALID && strcmp(why, cases[k].why) == 0,
+              "%s: kind=%u '%s'", cases[k].reference, kind, why);
+    }
+    CHECK(resolve(inst, "{\"n\\u0061me\": \"d\\u0062\"}", &kind, why, sizeof why) ==
+              BB_MECH_Outcome_Ready,
+          "an escaped `name` key and value resolve: '%s'", why);
+    close_instance(inst);
+}
+
 int main(void) {
     a_resolve_leaves_no_copy_behind();
     a_value_over_the_buffer_is_the_short_answer();
@@ -2101,6 +2256,11 @@ int main(void) {
     malformed_json_tokens_are_refused_as_malformed();
     a_null_settings_pointer_with_a_length_is_refused();
     a_key_longer_than_any_name_is_an_extra_member();
+    the_plain_byte_table_is_printable_ascii_but_quote_and_backslash();
+    the_kept_buffer_is_zero_past_its_settings();
+    a_name_given_twice_among_many_is_refused();
+    plain_and_escaped_materials_decode_alike();
+    reference_refusals_keep_their_order();
     if (failures) {
         fprintf(stderr, "%d failure(s)\n", failures);
         return 1;
