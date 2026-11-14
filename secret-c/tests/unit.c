@@ -27,6 +27,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* CI builds each test as one translation unit: the plugin source joins it in unit mode. A build
+ * that compiles the plugin source separately defines BUSBAR_SECRET_C_UNIT itself. */
+#ifndef BUSBAR_SECRET_C_UNIT
+#define BUSBAR_SECRET_C_UNIT
+#include "busbar_secret_c.c"
+#endif
+
 const bb_mech_Door *busbar_plugin_door(void);
 const void *busbar_secret_c_instance(size_t *len);
 
