@@ -1,0 +1,265 @@
+/*
+ * SPDX-License-Identifier: Apache-2.0
+ * Copyright (C) 2026 Busbar Inc and contributors
+ *
+ * The C test host for busbar-secret-c's tests: a host written against busbar_plugin.h alone, as the
+ * C-HEADER driver in busbar-plugin-abi is (no Rust, so no unsafe anywhere in these tests). It owns every
+ * answer buffer; its grow moves the answer to a larger zeroed block and wipes the old one, as the host
+ * does (I11), and can be told to refuse. It offers no crypto and answers `migrate_admit` FAULT: the
+ * secret plugin calls neither. Each test file includes the plugin source and then this file, so the
+ * plugin and its tests are one translation unit (c-check builds each `tests/*.c` alone).
+ */
+#ifndef SECRET_C_TEST_HOST_H
+#define SECRET_C_TEST_HOST_H
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int failures;
+
+#define CHECK(cond, ...)                                                                           \
+    do {                                                                                           \
+        if (!(cond)) {                                                                             \
+            failures++;                                                                            \
+            fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__);                                   \
+            fprintf(stderr, __VA_ARGS__);                                                          \
+            fprintf(stderr, "\n");                                                                 \
+        }                                                                                          \
+    } while (0)
+
+/* What the host saw: grows asked for, grows refused, logs, crypto and migrate_admit calls. */
+struct t_seen {
+    int refuse_grow;
+    int grows;
+    int logs;
+    int crypto_calls;
+    int admits;
+};
+
+static struct t_seen T_SEEN;
+
+static inline uint64_t t_clock(const void *ctx) {
+    (void)ctx;
+    return 0;
+}
+static inline bb_crypto_ret t_no_crypto(void) {
+    bb_crypto_ret r = { 2 /* INVALID */, 0, { NULL, 0 } };
+    T_SEEN.crypto_calls++;
+    return r;
+}
+static inline bb_crypto_ret t_random(const void *ctx, size_t len) {
+    (void)ctx;
+    (void)len;
+    return t_no_crypto();
+}
+static inline bb_crypto_ret t_crypto(const void *ctx, const bb_crypto_req *req) {
+    (void)ctx;
+    (void)req;
+    return t_no_crypto();
+}
+static inline void t_log(const void *ctx, uint32_t level, uint32_t error, bb_str msg) {
+    (void)ctx;
+    (void)level;
+    (void)error;
+    (void)msg;
+    T_SEEN.logs++;
+}
+static inline uint32_t t_log_level(const void *ctx) {
+    (void)ctx;
+    return BB_LOG_TRACE;
+}
+static inline bool t_grow(const void *ctx, bb_raw_out *o, size_t need) {
+    size_t cap;
+    uint8_t *b;
+    (void)ctx;
+    T_SEEN.grows++;
+    if (T_SEEN.refuse_grow || need > SIZE_MAX / 2 - o->len) {
+        return false;
+    }
+    cap = o->len + need > 2 * o->cap ? o->len + need : 2 * o->cap;
+    b = calloc(cap, 1);
+    if (b == NULL) {
+        return false;
+    }
+    if (o->len) {
+        memcpy(b, o->ptr, o->len);
+    }
+    if (o->cap) {
+        memset(o->ptr, 0, o->cap);
+    }
+    free(o->ptr);
+    o->ptr = b;
+    o->cap = cap;
+    return true;
+}
+static inline bb_deployment_id t_deployment(const void *ctx) {
+    bb_deployment_id d;
+    (void)ctx;
+    memset(&d, 0, sizeof d);
+    return d;
+}
+static inline bb_status t_migrate_admit(const void *ctx, uint64_t recoverable) {
+    (void)ctx;
+    (void)recoverable;
+    T_SEEN.admits++;
+    return BB_FAULT; /* a secret's open never calls it */
+}
+
+static inline const bb_host *t_host(void) {
+    static const bb_host host = { NULL,      t_clock,      t_clock, t_random,     t_crypto,
+                                  t_log,     t_log_level,  t_grow,  t_deployment, t_migrate_admit };
+    return &host;
+}
+
+/* A fresh answer buffer of cap zeroed bytes, as the host hands every entry. */
+static inline bb_raw_out t_out(size_t cap) {
+    bb_raw_out o;
+    o.ptr = calloc(cap ? cap : 1, 1);
+    o.len = 0;
+    o.cap = cap ? cap : 1;
+    if (o.ptr == NULL) {
+        exit(2);
+    }
+    return o;
+}
+
+/* The host zeroes an answer once it has read it. */
+static inline void t_free(bb_raw_out *o) {
+    if (o->ptr != NULL) {
+        memset(o->ptr, 0, o->cap);
+    }
+    free(o->ptr);
+    o->ptr = NULL;
+    o->len = o->cap = 0;
+}
+
+static inline bb_bytes t_bytes(const char *text) {
+    bb_bytes b;
+    b.ptr = (const uint8_t *)text;
+    b.len = text ? strlen(text) : 0;
+    return b;
+}
+
+/* The index-th record of an answer: its tag, body and body length. 0 when there is no such record or
+ * the answer is not a well-formed run of [head][body][zero pad to 8]. */
+static inline int t_record(const bb_raw_out *o, size_t index, uint16_t *tag, const uint8_t **body,
+                           uint32_t *len) {
+    size_t at = 0, k = 0;
+    while (at < o->len) {
+        bb_rec_head head;
+        size_t padded;
+        if (o->len - at < sizeof head) {
+            return 0;
+        }
+        memcpy(&head, o->ptr + at, sizeof head);
+        padded = ((size_t)head.len + 7u) & ~(size_t)7u;
+        if (head._r != 0 || padded > o->len - at - sizeof head) {
+            return 0;
+        }
+        if (k == index) {
+            *tag = head.tag;
+            *body = o->ptr + at + sizeof head;
+            *len = head.len;
+            return 1;
+        }
+        at += sizeof head + padded;
+        k++;
+    }
+    return 0;
+}
+
+/* The number of records, or (size_t)-1 when the answer is not a well-formed record run (a record's
+ * pad not zero included). */
+static inline size_t t_records(const bb_raw_out *o) {
+    size_t at = 0, k = 0;
+    while (at < o->len) {
+        bb_rec_head head;
+        size_t padded, p;
+        if (o->len - at < sizeof head) {
+            return (size_t)-1;
+        }
+        memcpy(&head, o->ptr + at, sizeof head);
+        padded = ((size_t)head.len + 7u) & ~(size_t)7u;
+        if (head._r != 0 || padded > o->len - at - sizeof head) {
+            return (size_t)-1;
+        }
+        for (p = head.len; p < padded; p++) {
+            if (o->ptr[at + sizeof head + p] != 0) {
+                return (size_t)-1;
+            }
+        }
+        at += sizeof head + padded;
+        k++;
+    }
+    return k;
+}
+
+/* The one record of tag in an answer: 1 when there is exactly one, with its body. */
+static inline int t_only(const bb_raw_out *o, uint16_t tag, const uint8_t **body, uint32_t *len) {
+    size_t k;
+    int found = 0;
+    uint16_t t;
+    const uint8_t *b;
+    uint32_t n;
+    for (k = 0; t_record(o, k, &t, &b, &n); k++) {
+        if (t == tag) {
+            found++;
+            *body = b;
+            *len = n;
+        }
+    }
+    return found == 1;
+}
+
+/* A failed answer: exactly one FAIL record and nothing else; its status, code and detail (NUL-ended
+ * into why). 0 when the answer is not exactly one FAIL. */
+static inline int t_fail(const bb_raw_out *o, uint32_t *status, uint32_t *code, char *why, size_t cap) {
+    uint16_t tag;
+    const uint8_t *body;
+    uint32_t len;
+    bb_fail_rec f;
+    why[0] = 0;
+    if (t_records(o) != 1 || !t_record(o, 0, &tag, &body, &len) || tag != BB_TAG_FAIL ||
+        len < sizeof f) {
+        return 0;
+    }
+    memcpy(&f, body, sizeof f);
+    *status = f.status;
+    *code = f.code;
+    snprintf(why, cap, "%.*s", (int)(len - sizeof f), (const char *)body + sizeof f);
+    return 1;
+}
+
+/* Whether every byte of the answer buffer from `from` to its capacity is zero. */
+static inline int t_zero_from(const bb_raw_out *o, size_t from) {
+    size_t k;
+    for (k = from; k < o->cap; k++) {
+        if (o->ptr[k] != 0) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static inline int t_contains(const uint8_t *text, size_t len, const char *needle) {
+    size_t n = strlen(needle), k;
+    if (text == NULL || n > len) {
+        return 0;
+    }
+    for (k = 0; k + n <= len; k++) {
+        if (memcmp(text + k, needle, n) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static inline int t_done(const char *what) {
+    if (failures) {
+        fprintf(stderr, "%s: %d failure(s)\n", what, failures);
+        return 1;
+    }
+    printf("%s: ok\n", what);
+    return 0;
+}
+#endif
