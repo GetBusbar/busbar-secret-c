@@ -3,19 +3,14 @@
  * Copyright (C) 2026 Busbar Inc and contributors
  *
  * THE C HEADER WITNESS, rehomed from core per the owner ruling "core is built and tested solo": this
- * plugin is the external C image that witnesses busbar_plugin.h (ABI-MIN3-INTERFACE §7.8). Driven by
- * the C test host (host.h), written against the public header alone, so no unsafe is involved.
+ * plugin is the external C image that witnesses busbar_plugin.h. Driven by the C test host (host.h),
+ * written against the public header alone, so no unsafe is involved.
  *
- * It holds what the image itself answers: the stamp (format, size, kind, kind ABI, mechanism, crypto,
- * name, former names), describe (the methods mask, one settings schema, one reference schema and
- * nothing else), and one opened instance answering a reference with host-owned bytes that close then
- * wipes. The loader's own refusals (another kind ABI, a stamp naming another kind) are core behaviour
- * and stay tested in core against its in-tree fixtures.
- *
- * TEST-VALUE (ported from the old c_abi_witness.c): kept, re-expressed over the MIN-3 entries. Dropped:
- * the includes-only-the-public-header scan (the plugin now includes libc for malloc and limits, and the
- * header's own C-HEADER driver judges the header) and the door/Statement agreement (there is no door:
- * the stamp is the one statement, checked here).
+ * It holds what the image itself answers: the door (magic, mechanism version, size, kind, kind ABI,
+ * layout fingerprint, the table), the Statement (name, version, settings schema, `declares`, the
+ * `secret-c` alias), the table's every slot, and one opened instance answering a reference into the
+ * host's own buffer, which close then wipes. The loader's own refusals (another kind ABI, a door naming
+ * another kind) are core behaviour and stay tested in core against its in-tree fixtures.
  */
 #define _POSIX_C_SOURCE 200809L
 #include "busbar_plugin.h"
@@ -23,86 +18,91 @@
 #include "busbar_secret_c.c"
 #include "host.h"
 
-static void the_stamp_states_the_headers_mechanism_and_secret_kind(void) {
-    const bb_plugin *p = busbar_plugin();
-    const bb_stamp *s;
-    static const uint8_t magic[16] = { 'B', 'U', 'S', 'B', 'A', 'R', 0, 'P',
-                                       'L', 'U', 'G', 'S', 'T', 'A', 'M', 'P' };
-    CHECK(p != 0 && p->stamp != 0, "the image exports busbar_plugin with a stamp");
-    if (p == 0 || p->stamp == 0) {
+static void the_door_states_the_headers_mechanism_and_secret_kind(void) {
+    const bb_mech_Door *d = busbar_plugin_door();
+    const bb_mech_Statement *st;
+    const bb_secret_Ops *ops;
+    CHECK(d != 0, "the image exports busbar_plugin_door");
+    if (d == 0) {
         return;
     }
-    s = p->stamp;
-    CHECK(memcmp(s->magic, magic, sizeof magic) == 0, "stamp magic");
-    CHECK(s->format == 2, "stamp format %u", (unsigned)s->format);
-    CHECK(s->size == sizeof(bb_stamp), "stamp size %u", (unsigned)s->size);
-    CHECK(s->kind == BB_KIND_SECRET, "stamp kind %u", (unsigned)s->kind);
-    CHECK(s->kind_abi == BB_SECRET_ABI, "stamp kind ABI %u", (unsigned)s->kind_abi);
-    CHECK(s->mechanism == BB_MECHANISM, "stamp mechanism %u", (unsigned)s->mechanism);
-    CHECK(s->layout == BB_SECRET_FP, "stamp layout fingerprint");
-    CHECK(memcmp(s->crypto, "external", 8) == 0, "stamp crypto is external");
-    CHECK(strcmp((const char *)s->name, "busbar-secret-c") == 0, "stamp name '%s'", (const char *)s->name);
-    CHECK(p->kind_vt != 0, "the kind vt is present");
-    CHECK(p->former_names.len == sizeof "secret-c" - 1 &&
-              memcmp(p->former_names.ptr, "secret-c", p->former_names.len) == 0,
-          "former_names is secret-c");
+    CHECK(strcmp(BB_MECH_DOOR_SYMBOL, "busbar_plugin_door") == 0, "the one symbol");
+    CHECK(d->magic == BB_MECH_DOOR_MAGIC, "door magic");
+    CHECK(d->mechanism_version == BB_MECH_MECHANISM_VERSION, "door mechanism %u",
+          (unsigned)d->mechanism_version);
+    CHECK(d->size == sizeof(bb_mech_Door), "door size %u", (unsigned)d->size);
+    CHECK(d->kind == BB_MECH_KindCode_Secret, "door kind %u", (unsigned)d->kind);
+    CHECK(d->kind_abi == BB_SECRET_ABI_VERSION, "door kind ABI %u", (unsigned)d->kind_abi);
+    CHECK(d->layout == BB_SECRET_LAYOUT_FINGERPRINT, "door layout fingerprint");
+    CHECK(d->ready == 0 && d->migrate == 0, "no ready and no migrate: a secret opens as it is");
+
+    st = d->statement;
+    CHECK(st != 0 && st->size >= sizeof(bb_mech_Statement), "the Statement is whole");
+    if (st == 0) {
+        return;
+    }
+    CHECK(st->kind == d->kind && st->kind_abi == d->kind_abi, "the Statement agrees with the door");
+    CHECK(st->name.len == strlen("busbar-secret-c") &&
+              memcmp(st->name.ptr, "busbar-secret-c", st->name.len) == 0,
+          "Statement name");
+    CHECK(st->version.len == strlen("1.6.0") && memcmp(st->version.ptr, "1.6.0", st->version.len) == 0,
+          "Statement version");
+    CHECK(st->max_inflight > 0, "the Statement bounds its in-flight calls");
+    CHECK(st->settings_schema.fmt == BB_MECH_BLOB_JSON && st->settings_schema.flags == 0 &&
+              t_contains(st->settings_schema.ptr, st->settings_schema.len, "\"values\""),
+          "a public JSON settings schema naming values");
+    CHECK(t_contains(st->extensions.ptr, st->extensions.len, "declares"),
+          "the extensions state `declares`");
+    CHECK(st->rewrites_len == 1 && st->rewrites[0].class_ == BB_MECH_REWRITE_ALIAS &&
+              st->rewrites[0].from.len == strlen("secret-c") &&
+              memcmp(st->rewrites[0].from.ptr, "secret-c", st->rewrites[0].from.len) == 0 &&
+              st->rewrites[0].to.len == 0,
+          "the alias secret-c");
+    CHECK(st->secret_refs_len == 0 && st->families_len == 0 && st->diag_ids_len == 0 &&
+              st->kind_tail == 0 && st->marks == 0,
+          "nothing else is stated");
+
+    ops = (const bb_secret_Ops *)d->ops;
+    CHECK(ops->head.size == sizeof(bb_secret_Ops) && ops->head.slots == BB_SECRET_SLOTS,
+          "the table's size and slots");
+    CHECK(ops->head.validate && ops->head.open && ops->head.refresh && ops->head.retire &&
+              ops->head.tick && ops->head.drive && ops->head.cancel && ops->head.release &&
+              ops->head.close && ops->resolve && ops->check,
+          "every slot is wired");
 }
 
-static void describe_answers_the_methods_and_both_schemas(void) {
-    bb_raw_out o = t_out(64);
-    const uint8_t *body;
-    uint32_t len;
-    bb_mask_rec mask;
-    CHECK(busbar_plugin()->describe(t_host(), &o) == BB_OK, "describe is BB_OK");
-    CHECK(t_records(&o) == 3, "describe answers three records: %zu", t_records(&o));
-    CHECK(t_only(&o, BB_TAG_D_METHODS, &body, &len) && len == sizeof mask, "one D_METHODS");
-    if (t_only(&o, BB_TAG_D_METHODS, &body, &len) && len == sizeof mask) {
-        memcpy(&mask, body, sizeof mask);
-        CHECK(mask.mask == BB_SECRET_REQUIRED, "the methods mask is M_RESOLVE: %llu",
-              (unsigned long long)mask.mask);
-    }
-    CHECK(t_only(&o, BB_TAG_D_SCHEMA, &body, &len) && t_contains(body, len, "\"values\""),
-          "one settings schema naming values");
-    CHECK(t_only(&o, BB_TAG_SECRET_D_REF_SCHEMA, &body, &len) && t_contains(body, len, "\"name\""),
-          "one reference schema naming name");
-    t_free(&o);
+static void a_malformed_call_is_a_fault(void) {
+    bb_mech_InHead in;
+    bb_mech_OutHead out;
+    t_in(&in, sizeof in, BB_MECH_SLOT_TICK); /* the wrong slot for resolve's entry */
+    t_out(&out, sizeof out);
+    CHECK(t_ops()->head.close(0, &in, &out) == BB_MECH_Outcome_Fault && out.outcome == BB_MECH_Outcome_Fault,
+          "an in naming another slot is FAULT");
 }
 
 static void an_instance_exchanges_host_owned_bytes(void) {
-    const bb_plugin *p = busbar_plugin();
-    const bb_secret_vt *vt = (const bb_secret_vt *)p->kind_vt;
-    bb_raw_out o = t_out(64);
-    const uint8_t *body;
-    uint32_t len;
-    bb_instance_rec rec;
-    const void *inst;
-
-    CHECK(p->open(t_host(), t_bytes("{\"values\":{\"probe\":\"c-abi-bytes\"}}"), 0, &o) == BB_OK,
-          "open is BB_OK");
-    CHECK(t_records(&o) == 1 && t_only(&o, BB_TAG_INSTANCE, &body, &len) && len == sizeof rec,
-          "open answers one INSTANCE");
-    if (!t_only(&o, BB_TAG_INSTANCE, &body, &len) || len != sizeof rec) {
-        t_free(&o);
+    void *inst = 0;
+    uint8_t buf[64];
+    bb_secret_ResolveOut out;
+    char why[256];
+    CHECK(t_settings(T_OPEN, t_bytes("{\"values\":{\"probe\":\"c-abi-bytes\"}}"), &inst, why,
+                     sizeof why, 0, 0),
+          "open is READY: %s", why);
+    if (inst == 0) {
         return;
     }
-    memcpy(&rec, body, sizeof rec);
-    inst = (const void *)(uintptr_t)rec.inst;
-    t_free(&o);
-
-    o = t_out(64);
-    CHECK(vt->resolve(inst, t_host(), t_bytes("{\"name\":\"probe\"}"), &o) == BB_OK,
-          "resolve is BB_OK");
-    CHECK(t_records(&o) == 1 && t_only(&o, BB_TAG_SECRET_VALUE, &body, &len) &&
-              len == strlen("c-abi-bytes") && memcmp(body, "c-abi-bytes", len) == 0,
-          "one VALUE with the material's bytes, in the host's buffer");
-    t_free(&o);
-
-    CHECK(p->close(inst) == BB_OK, "close is BB_OK");
+    memset(buf, 0, sizeof buf);
+    CHECK(t_resolve(inst, t_bytes("{\"name\":\"probe\"}"), buf, sizeof buf, &out) ==
+              BB_MECH_Outcome_Ready,
+          "resolve is READY");
+    CHECK(out.secret.len == strlen("c-abi-bytes") && memcmp(buf, "c-abi-bytes", out.secret.len) == 0,
+          "the material's bytes, in the host's buffer");
+    CHECK(t_close(inst) == BB_MECH_Outcome_Ready, "close is READY");
 }
 
 int main(void) {
-    the_stamp_states_the_headers_mechanism_and_secret_kind();
-    describe_answers_the_methods_and_both_schemas();
+    the_door_states_the_headers_mechanism_and_secret_kind();
+    a_malformed_call_is_a_fault();
     an_instance_exchanges_host_owned_bytes();
     return t_done("secret-c header witness");
 }
