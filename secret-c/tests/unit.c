@@ -255,8 +255,8 @@ static void references_name_only_a_non_empty_name(void) {
  * open touches neither. */
 static void instances_are_independent(void) {
     char why[256];
-    const void *one = open_instance("{\"values\": {\"db\": \"first\"}}");
-    const void *two = open_instance("{\"values\": {\"db\": \"second\"}}");
+    void *one = open_instance("{\"values\": {\"db\": \"first\"}}");
+    void *two = open_instance("{\"values\": {\"db\": \"second\"}}");
     CHECK(one != 0 && two != 0 && one != two, "two instances open at once");
     CHECK(!open_text("{\"values\": {\"db\": \"\"}}", why, sizeof why), "a bad third open is refused");
     if (one != 0) {
