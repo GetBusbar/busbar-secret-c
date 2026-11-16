@@ -1,35 +1,59 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-/* A focused lifecycle/schema probe. CI builds each test as one translation unit, so the plugin
- * source joins this file. With no arguments it runs every schema/parser pair itself; `--schema`
- * and `--validate <settings>` keep the single-shot probe modes. */
+/* A focused schema/open probe, driven through the MIN-3 entries by the C test host (host.h). CI builds
+ * each test as one translation unit, so the plugin source joins this file. With no arguments it runs
+ * every schema/parser pair itself; `--schema` prints the D_SCHEMA record and `--validate <settings>`
+ * runs open DRY_RUN (the old `validate`): both keep the single-shot probe modes. */
+#define _POSIX_C_SOURCE 200809L
 #include "busbar_plugin.h"
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 
 #include "busbar_secret_c.c"
+#include "host.h"
 
-static int validate_text(const bb_mech_Door *door, const char *text, size_t len) {
-    bb_mech_ValidateIn in;
-    bb_mech_OutHead out;
-    unsigned char error[256];
-    memset(&in, 0, sizeof in);
-    memset(&out, 0, sizeof out);
-    in.head.size = sizeof in;
-    in.settings.ptr = (const uint8_t *)text;
-    in.settings.len = len;
-    in.settings.fmt = BB_MECH_BLOB_JSON;
-    in.err_buf = error;
-    in.err_cap = sizeof error;
-    out.size = sizeof out;
-    door->ops->validate(NULL, &in, &out);
-    return out.outcome == BB_MECH_Outcome_Ready ? 0 : 1;
+/* 0 when open DRY_RUN accepts these bytes (BB_OK, no records); 1 when it refuses (exactly one FAIL,
+ * REFUSED CONFIG); 2 for any other answer. */
+static int validate_text(const char *text, size_t len) {
+    bb_raw_out o = t_out(64);
+    bb_bytes config;
+    uint32_t status = 0, code = 0;
+    char why[256];
+    int r;
+    config.ptr = (const uint8_t *)text;
+    config.len = len;
+    bb_status s = busbar_plugin()->open(t_host(), config, BB_OPEN_DRY_RUN, &o);
+    if (s == BB_OK) {
+        r = o.len == 0 ? 0 : 2;
+    } else if (s == BB_REFUSED && t_fail(&o, &status, &code, why, sizeof why) &&
+               status == BB_REFUSED && code == BB_R_CONFIG) {
+        r = 1;
+    } else {
+        r = 2;
+    }
+    t_free(&o);
+    return r;
 }
 
-static int failures;
+/* The D_SCHEMA record of describe, copied into a fresh NUL-ended block (caller frees); NULL if absent. */
+static char *schema_text(size_t *len) {
+    bb_raw_out o = t_out(64);
+    const uint8_t *body;
+    uint32_t n;
+    char *text = NULL;
+    if (busbar_plugin()->describe(t_host(), &o) == BB_OK &&
+        t_only(&o, BB_TAG_D_SCHEMA, &body, &n)) {
+        text = malloc((size_t)n + 1);
+        if (text == NULL) {
+            exit(2);
+        }
+        memcpy(text, body, n);
+        text[n] = '\0';
+        *len = n;
+    }
+    t_free(&o);
+    return text;
+}
 
-static void expect(const bb_mech_Door *door, const char *text, size_t len, int accepted) {
-    int got = validate_text(door, text, len);
+static void expect(const char *text, size_t len, int accepted) {
+    int got = validate_text(text, len);
     if (got != (accepted ? 0 : 1)) {
         failures++;
         fprintf(stderr, "FAIL lifecycle: expected %s for %.80s%s\n",
@@ -37,8 +61,8 @@ static void expect(const bb_mech_Door *door, const char *text, size_t len, int a
     }
 }
 
-static void expect_str(const bb_mech_Door *door, const char *text, int accepted) {
-    expect(door, text, strlen(text), accepted);
+static void expect_str(const char *text, int accepted) {
+    expect(text, strlen(text), accepted);
 }
 
 /* {"values":{"<name>":"<value>"}} with `name_len` 'n's and `value_len` copies of `unit`. */
@@ -63,11 +87,11 @@ static char *pair(size_t name_len, const char *unit, size_t value_len, size_t *l
     return text;
 }
 
-static void expect_pair(const bb_mech_Door *door, size_t name_len, const char *unit,
+static void expect_pair(size_t name_len, const char *unit,
                         size_t value_len, int accepted) {
     size_t len;
     char *text = pair(name_len, unit, value_len, &len);
-    expect(door, text, len, accepted);
+    expect(text, len, accepted);
     free(text);
 }
 
@@ -78,8 +102,7 @@ static void expect_marker(const char *schema, const char *marker) {
     }
 }
 
-static int self_check(const bb_mech_Door *door) {
-    const bb_mech_Blob *blob = &door->statement->settings_schema;
+static int self_check(void) {
     char *schema;
     char *padded;
     static const char *const cases_accepted[] = {
@@ -100,16 +123,12 @@ static int self_check(const bb_mech_Door *door) {
     };
     size_t k;
 
-    if (blob->fmt != BB_MECH_BLOB_JSON || blob->flags != 0 || blob->ptr == NULL || blob->len == 0) {
-        fprintf(stderr, "FAIL schema: the Statement publishes no JSON settings schema\n");
+    size_t schema_len = 0;
+    schema = schema_text(&schema_len);
+    if (schema == NULL || schema_len == 0) {
+        fprintf(stderr, "FAIL schema: describe publishes no D_SCHEMA record\n");
         return 1;
     }
-    schema = malloc(blob->len + 1);
-    if (schema == NULL) {
-        return 2;
-    }
-    memcpy(schema, blob->ptr, blob->len);
-    schema[blob->len] = '\0';
     expect_marker(schema, "\"$schema\": \"https://json-schema.org/draft/2020-12/schema\"");
     expect_marker(schema, "\"additionalProperties\": false");
     expect_marker(schema, "\"required\": [\n    \"values\"\n  ]");
@@ -119,16 +138,16 @@ static int self_check(const bb_mech_Door *door) {
     free(schema);
 
     for (k = 0; k < sizeof cases_accepted / sizeof cases_accepted[0]; k++) {
-        expect_str(door, cases_accepted[k], 1);
+        expect_str(cases_accepted[k], 1);
     }
     for (k = 0; k < sizeof cases_refused / sizeof cases_refused[0]; k++) {
-        expect_str(door, cases_refused[k], 0);
+        expect_str(cases_refused[k], 0);
     }
-    expect_pair(door, 1024, "v", 1024, 1);
-    expect_pair(door, 1025, "v", 1, 0);
-    expect_pair(door, 1, "v", 1025, 0);
+    expect_pair(1024, "v", 1024, 1);
+    expect_pair(1025, "v", 1, 0);
+    expect_pair(1, "v", 1025, 0);
     /* 513 two-byte characters: 1026 UTF-8 bytes, over the byte bound but under 1024 characters. */
-    expect_pair(door, 1, "\xc3\xa9", 513, 0);
+    expect_pair(1, "\xc3\xa9", 513, 0);
 
     padded = malloc(13 + 8192 + 1);
     if (padded == NULL) {
@@ -137,7 +156,7 @@ static int self_check(const bb_mech_Door *door) {
     memcpy(padded, "{\"values\":{}}", 13);
     memset(padded + 13, ' ', 8192);
     padded[13 + 8192] = '\0';
-    expect(door, padded, 13 + 8192, 0);
+    expect(padded, 13 + 8192, 0);
     free(padded);
 
     if (failures != 0) {
@@ -149,20 +168,22 @@ static int self_check(const bb_mech_Door *door) {
 }
 
 int main(int argc, char **argv) {
-    const bb_mech_Door *door = busbar_plugin_door();
     if (argc == 1) {
-        return self_check(door);
+        return self_check();
     }
     if (argc == 2 && strcmp(argv[1], "--schema") == 0) {
-        const bb_mech_Blob *schema = &door->statement->settings_schema;
-        if (schema->fmt != BB_MECH_BLOB_JSON || schema->flags != 0 || schema->ptr == NULL ||
-            schema->len == 0) {
+        size_t len = 0;
+        char *schema = schema_text(&len);
+        int r;
+        if (schema == NULL || len == 0) {
             return 2;
         }
-        return fwrite(schema->ptr, 1, schema->len, stdout) == schema->len ? 0 : 2;
+        r = fwrite(schema, 1, len, stdout) == len ? 0 : 2;
+        free(schema);
+        return r;
     }
     if (argc == 3 && strcmp(argv[1], "--validate") == 0) {
-        return validate_text(door, argv[2], strlen(argv[2]));
+        return validate_text(argv[2], strlen(argv[2]));
     }
     return 2;
 }
