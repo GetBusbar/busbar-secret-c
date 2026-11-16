@@ -8,7 +8,7 @@
  * door's table, and holds each answer to the mechanism's rules (the outcome mirrors the return value,
  * the head states the plugin's size, a resolve answer lies in the buffer it was lent). Each test file
  * includes the plugin source and then this file, so the plugin and its tests are one translation unit
- * (c-check builds each `tests/*.c` alone).
+ * (c-check builds each C file in tests alone).
  */
 #ifndef SECRET_C_TEST_HOST_H
 #define SECRET_C_TEST_HOST_H
