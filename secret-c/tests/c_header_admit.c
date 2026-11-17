@@ -76,6 +76,7 @@ static void an_instance_exchanges_host_owned_bytes(void) {
     uint32_t len;
     bb_instance_rec rec;
     const void *inst;
+    bb_bytes request;
 
     CHECK(p->open(t_host(), t_bytes("{\"values\":{\"probe\":\"c-abi-bytes\"}}"), 0, &o) == BB_OK,
           "open is BB_OK");
@@ -90,8 +91,10 @@ static void an_instance_exchanges_host_owned_bytes(void) {
     t_free(&o);
 
     o = t_out(64);
-    CHECK(vt->resolve(inst, t_host(), t_bytes("{\"name\":\"probe\"}"), &o) == BB_OK,
+    request = t_config_request(t_bytes("{\"name\":\"probe\"}"));
+    CHECK(vt->resolve(inst, t_host(), request, &o) == BB_OK,
           "resolve is BB_OK");
+    t_drop_request(request);
     CHECK(t_records(&o) == 1 && t_only(&o, BB_TAG_SECRET_VALUE, &body, &len) &&
               len == strlen("c-abi-bytes") && memcmp(body, "c-abi-bytes", len) == 0,
           "one VALUE with the material's bytes, in the host's buffer");

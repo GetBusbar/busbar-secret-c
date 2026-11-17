@@ -10,7 +10,9 @@
  *             answer one INSTANCE. A refusal is REFUSED CONFIG naming why. There is no `migrate` entry
  *             (round 31): this plugin has no old formats, so its `open` answers no CONFIG, and a 1.5.x
  *             config naming `secret-c` opens unedited.
- *   resolve   one VALUE (the decoded material) written straight into the answer; an unknown name is
+ *   resolve   the request is one CONFIG record holding the reference's `settings` (§8.2, the loader's
+ *             encode_reference); a request that is not is REFUSED INVALID, as a reference that is not an
+ *             object is. One VALUE (the decoded material) written straight into the answer; an unknown name is
  *             REFUSED NOT_FOUND, a malformed reference REFUSED INVALID; every failure goes through bb_fail,
  *             which zeroes what was written first.
  *   resume    FAULT (it never answers NEED). cancel: BB_OK, a no-op. close: wipes and frees the instance.
@@ -966,15 +968,47 @@ static bb_status sc_open(const bb_host *h, bb_bytes config, uint32_t flags, bb_r
 #define not_found(h, o, text) bb_fail(h, o, BB_REFUSED, BB_R_NOT_FOUND, (text) + 0 * TEXT_LEN(text))
 #define internal(h, o, text) bb_fail(h, o, BB_FAILED, BB_F_INTERNAL, (text) + 0 * TEXT_LEN(text))
 
-static bb_status sc_resolve(const void *inst, const bb_host *h, bb_bytes reference, bb_raw_out *out) {
+/* The reference's `settings` object inside a resolve request: the request leads with one CONFIG record
+ * whose body is the object (§8.2; the loader writes it with encode_reference), read by the records rules
+ * of §3 (reserved half zero, the padded body inside the request, the pad zero). 0 when the request does
+ * not lead with such a record: it then carries no settings object at all. */
+static int reference_settings(bb_bytes request, bb_bytes *settings) {
+    bb_rec_head head;
+    uint64_t padded, k;
+    if (request.ptr == 0 || request.len < sizeof head) {
+        return 0;
+    }
+    memcpy(&head, request.ptr, sizeof head);
+    if (head.tag != BB_TAG_CONFIG || head._r != 0) {
+        return 0;
+    }
+    padded = ((uint64_t)head.len + 7u) & ~(uint64_t)7u;
+    if (padded > (uint64_t)(request.len - sizeof head)) {
+        return 0;
+    }
+    for (k = head.len; k < padded; k++) {
+        if (request.ptr[sizeof head + k] != 0) {
+            return 0;
+        }
+    }
+    settings->ptr = request.ptr + sizeof head;
+    settings->len = head.len;
+    return 1;
+}
+
+static bb_status sc_resolve(const void *inst, const bb_host *h, bb_bytes request, bb_raw_out *out) {
     const struct instance *s = inst;
     uint8_t name[MATERIAL_CAP];
     uint8_t *body;
     size_t name_len = 0, len = 0, got = 0;
     enum reference_shape shape;
     struct cursor c, probe;
+    bb_bytes reference;
     if (s == 0) {
         return BB_FAULT;
+    }
+    if (!reference_settings(request, &reference)) {
+        return invalid(h, out, "secret settings are not a JSON object");
     }
     if (reference.len == 0) {
         return invalid(h, out, MISSING_NAME);

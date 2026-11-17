@@ -106,13 +106,13 @@ static void close_instance(const void *inst) {
     CHECK(plugin()->close(inst) == BB_OK, "close is BB_OK");
 }
 
-/* resolve over exactly these bytes. On BB_OK the answer must be exactly one VALUE, copied into buf;
+/* resolve over exactly this request. On BB_OK the answer must be exactly one VALUE, copied into buf;
  * on a refusal or failure exactly one FAIL, whose code becomes kind. */
-static int resolve_bytes(const void *inst, bb_bytes reference, uint8_t *buf, size_t buf_cap,
-                         size_t *got, uint32_t *kind, char *why, size_t cap) {
+static int resolve_request(const void *inst, bb_bytes request, uint8_t *buf, size_t buf_cap,
+                           size_t *got, uint32_t *kind, char *why, size_t cap) {
     bb_raw_out o = t_out(64);
     uint32_t status = 0, code = 0;
-    bb_status s = vt()->resolve(inst, t_host(), reference, &o);
+    bb_status s = vt()->resolve(inst, t_host(), request, &o);
     int r = T_BAD_ANSWER;
     why[0] = 0;
     *kind = KIND_NONE;
@@ -137,6 +137,16 @@ static int resolve_bytes(const void *inst, bb_bytes reference, uint8_t *buf, siz
                                                               : KIND_NONE;
     }
     t_free(&o);
+    return r;
+}
+
+/* resolve over exactly these reference settings bytes, sent as the loader sends them: one CONFIG
+ * record. */
+static int resolve_bytes(const void *inst, bb_bytes reference, uint8_t *buf, size_t buf_cap,
+                         size_t *got, uint32_t *kind, char *why, size_t cap) {
+    bb_bytes request = t_config_request(reference);
+    int r = resolve_request(inst, request, buf, buf_cap, got, kind, why, cap);
+    t_drop_request(request);
     return r;
 }
 
@@ -206,6 +216,7 @@ static void a_value_over_the_first_buffer_grows_the_answer(void) {
     uint32_t len;
     bb_status s;
     const void *inst;
+    bb_bytes request;
     size_t n = (size_t)snprintf(settings, sizeof settings, "{\"values\": {\"db\": \"");
     memset(settings + n, 'g', 1000);
     snprintf(settings + n + 1000, sizeof settings - n - 1000, "\"}}");
@@ -216,7 +227,9 @@ static void a_value_over_the_first_buffer_grows_the_answer(void) {
     }
     o = t_out(16);
     T_SEEN.grows = 0;
-    s = vt()->resolve(inst, t_host(), t_bytes("{\"name\": \"db\"}"), &o);
+    request = t_config_request(t_bytes("{\"name\": \"db\"}"));
+    s = vt()->resolve(inst, t_host(), request, &o);
+    t_drop_request(request);
     CHECK(s == BB_OK && T_SEEN.grows >= 1 && t_only(&o, BB_TAG_SECRET_VALUE, &body, &len) &&
               len == 1000 && body[0] == 'g' && body[999] == 'g',
           "a 1000-byte value grows a 16-byte answer and is written whole: status %u grows %d",
@@ -226,7 +239,9 @@ static void a_value_over_the_first_buffer_grows_the_answer(void) {
 
     o = t_out(16);
     T_SEEN.refuse_grow = 1;
-    s = vt()->resolve(inst, t_host(), t_bytes("{\"name\": \"db\"}"), &o);
+    request = t_config_request(t_bytes("{\"name\": \"db\"}"));
+    s = vt()->resolve(inst, t_host(), request, &o);
+    t_drop_request(request);
     T_SEEN.refuse_grow = 0;
     CHECK(s == BB_FAILED && t_fail(&o, &status, &code, why, sizeof why) && code == BB_F_INTERNAL &&
               strcmp(why, "resolve: the value does not fit the answer") == 0,
@@ -869,7 +884,8 @@ static void malformed_json_tokens_are_refused_as_malformed(void) {
     close_instance(inst);
 }
 
-/* Bytes with a length but no pointer are not an object: refused, never dereferenced. */
+/* Bytes with a length but no pointer are not an object (settings) nor a request (resolve): refused,
+ * never dereferenced. */
 static void a_null_pointer_with_a_length_is_refused(void) {
     char why[256];
     uint32_t kind;
@@ -883,9 +899,83 @@ static void a_null_pointer_with_a_length_is_refused(void) {
     if (inst == 0) {
         return;
     }
-    CHECK(resolve_bytes(inst, (bb_bytes){ NULL, 13 }, 0, 0, &got, &kind, why, sizeof why) == T_REFUSED &&
+    CHECK(resolve_request(inst, (bb_bytes){ NULL, 13 }, 0, 0, &got, &kind, why, sizeof why) == T_REFUSED &&
               kind == KIND_INVALID && strcmp(why, "secret settings are not a JSON object") == 0,
           "resolve refuses a NULL reference pointer with a length as not an object: '%s'", why);
+    close_instance(inst);
+}
+
+/* One record of `tag` around body, its reserved half `r`, its stated length `len` and its first pad
+ * byte `pad` (the body is 13 bytes, so 3 pad bytes follow it), into rec; answers the request. */
+static bb_bytes framed(uint8_t *rec, size_t cap, uint16_t tag, uint16_t r, uint32_t len, uint8_t pad) {
+    static const char body[] = "{\"name\":\"db\"}";
+    bb_rec_head head;
+    bb_bytes b;
+    head.tag = tag;
+    head._r = r;
+    head.len = len;
+    memset(rec, 0, cap);
+    memcpy(rec, &head, sizeof head);
+    memcpy(rec + sizeof head, body, sizeof body - 1);
+    rec[sizeof head + sizeof body - 1] = pad;
+    b.ptr = rec;
+    b.len = sizeof head + 16;
+    return b;
+}
+
+/* The reference arrives as the loader writes it: one CONFIG record whose body is the `settings`
+ * object (§8.2, encode_reference). A request that does not lead with a well-formed CONFIG record
+ * carries no settings object: bare JSON, another tag, a set reserved half, a non-zero pad, a length
+ * past the request and a request shorter than a record head are each REFUSED INVALID, never read as a
+ * reference. The same settings in a well-formed record resolve. */
+static void a_reference_arrives_as_one_config_record(void) {
+    static const char *const what[] = {
+        "bare JSON", "a TEXT record", "a set reserved half", "a non-zero pad", "a length past the request",
+        "a request shorter than a record head",
+    };
+    uint8_t rec[32];
+    char why[256];
+    uint32_t kind;
+    size_t got, k;
+    const void *inst = open_instance("{\"values\":{\"db\":\"x\"}}");
+    CHECK(inst != 0, "opens for framed references");
+    if (inst == 0) {
+        return;
+    }
+    for (k = 0; k < sizeof what / sizeof what[0]; k++) {
+        bb_bytes request;
+        switch (k) {
+        case 0:
+            request = t_bytes("{\"name\":\"db\"}");
+            break;
+        case 1:
+            request = framed(rec, sizeof rec, BB_TAG_TEXT, 0, 13, 0);
+            break;
+        case 2:
+            request = framed(rec, sizeof rec, BB_TAG_CONFIG, 1, 13, 0);
+            break;
+        case 3:
+            request = framed(rec, sizeof rec, BB_TAG_CONFIG, 0, 13, 0x20);
+            break;
+        case 4:
+            request = framed(rec, sizeof rec, BB_TAG_CONFIG, 0, 17, 0);
+            break;
+        default:
+            request = framed(rec, sizeof rec, BB_TAG_CONFIG, 0, 13, 0);
+            request.len = sizeof(bb_rec_head) - 1;
+            break;
+        }
+        CHECK(resolve_request(inst, request, 0, 0, &got, &kind, why, sizeof why) == T_REFUSED &&
+                  kind == KIND_INVALID && strcmp(why, "secret settings are not a JSON object") == 0,
+              "a request of %s is refused as no settings object: kind=%u '%s'", what[k], kind, why);
+    }
+    {
+        uint8_t buf[8];
+        CHECK(resolve_request(inst, framed(rec, sizeof rec, BB_TAG_CONFIG, 0, 13, 0), buf, sizeof buf,
+                              &got, &kind, why, sizeof why) == T_OK &&
+                  got == 1 && buf[0] == 'x',
+              "a well-formed CONFIG record resolves: '%s'", why);
+    }
     close_instance(inst);
 }
 
@@ -1063,6 +1153,7 @@ int main(void) {
     every_json_value_type_parses_before_the_settings_rules();
     malformed_json_tokens_are_refused_as_malformed();
     a_null_pointer_with_a_length_is_refused();
+    a_reference_arrives_as_one_config_record();
     a_key_longer_than_any_name_is_an_extra_member();
     the_plain_byte_table_is_printable_ascii_but_quote_and_backslash();
     the_instance_keeps_exactly_its_settings();

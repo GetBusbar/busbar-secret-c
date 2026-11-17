@@ -7,7 +7,7 @@
  * answer buffer; its grow moves the answer to a larger zeroed block and wipes the old one, as the host
  * does (I11), and can be told to refuse. It offers no crypto and answers `migrate_admit` FAULT: the
  * secret plugin calls neither. Each test file includes the plugin source and then this file, so the
- * plugin and its tests are one translation unit (c-check builds each `tests/*.c` alone).
+ * plugin and its tests are one translation unit (c-check builds each C file in tests alone).
  */
 #ifndef SECRET_C_TEST_HOST_H
 #define SECRET_C_TEST_HOST_H
@@ -138,6 +138,38 @@ static inline bb_bytes t_bytes(const char *text) {
     b.ptr = (const uint8_t *)text;
     b.len = text ? strlen(text) : 0;
     return b;
+}
+
+/* A resolve request as the loader writes it (encode_reference): one CONFIG record whose body is the
+ * reference's `settings` bytes, padded with zeros to 8, in a block of exactly its size. Free it with
+ * t_drop_request. */
+static inline bb_bytes t_config_request(bb_bytes settings) {
+    bb_rec_head head;
+    size_t padded = (settings.len + 7u) & ~(size_t)7u;
+    uint8_t *b = calloc(sizeof head + padded, 1);
+    bb_bytes r;
+    if (b == NULL) {
+        exit(2);
+    }
+    head.tag = BB_TAG_CONFIG;
+    head._r = 0;
+    head.len = (uint32_t)settings.len;
+    memcpy(b, &head, sizeof head);
+    if (settings.len) {
+        memcpy(b + sizeof head, settings.ptr, settings.len);
+    }
+    r.ptr = b;
+    r.len = sizeof head + padded;
+    return r;
+}
+
+/* The host zeroes a request once the call returns. */
+static inline void t_drop_request(bb_bytes request) {
+    uint8_t *b = (uint8_t *)(uintptr_t)request.ptr;
+    if (b != NULL) {
+        memset(b, 0, request.len);
+    }
+    free(b);
 }
 
 /* The index-th record of an answer: its tag, body and body length. 0 when there is no such record or
