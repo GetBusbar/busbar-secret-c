@@ -1,40 +1,54 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-/* A focused schema/validate probe, driven through the door's table by the C test host (host.h). CI
- * builds each test as one translation unit, so the plugin source joins this file. With no arguments it
- * runs every schema/parser pair itself; `--schema` prints the Statement's settings schema and
- * `--validate <settings>` runs `validate`: both keep the single-shot probe modes. */
+/* A focused schema/open probe, driven through the MIN-3 entries by the C test host (host.h). CI builds
+ * each test as one translation unit, so the plugin source joins this file. With no arguments it runs
+ * every schema/parser pair itself; `--schema` prints the D_SCHEMA record and `--validate <settings>`
+ * runs open DRY_RUN (the old `validate`): both keep the single-shot probe modes. */
 #define _POSIX_C_SOURCE 200809L
 #include "busbar_plugin.h"
 
 #include "busbar_secret_c.c"
 #include "host.h"
 
-/* 0 when validate accepts these bytes; 1 when it refuses (FAILED, with its text); 2 for any other
- * answer. */
+/* 0 when open DRY_RUN accepts these bytes (BB_OK, no records); 1 when it refuses (exactly one FAIL,
+ * REFUSED CONFIG); 2 for any other answer. */
 static int validate_text(const char *text, size_t len) {
-    bb_mech_Blob config = t_bytes("");
+    bb_raw_out o = t_out(64);
+    bb_bytes config;
+    uint32_t status = 0, code = 0;
     char why[256];
     int r;
     config.ptr = (const uint8_t *)text;
     config.len = len;
-    r = t_settings(T_VALIDATE, config, 0, why, sizeof why, 0, 0);
-    return r ? 0 : (why[0] != 0 ? 1 : 2);
+    bb_status s = busbar_plugin()->open(t_host(), config, BB_OPEN_DRY_RUN, &o);
+    if (s == BB_OK) {
+        r = o.len == 0 ? 0 : 2;
+    } else if (s == BB_REFUSED && t_fail(&o, &status, &code, why, sizeof why) &&
+               status == BB_REFUSED && code == BB_R_CONFIG) {
+        r = 1;
+    } else {
+        r = 2;
+    }
+    t_free(&o);
+    return r;
 }
 
-/* The Statement's settings schema, copied into a fresh NUL-ended block (caller frees); NULL if absent. */
+/* The D_SCHEMA record of describe, copied into a fresh NUL-ended block (caller frees); NULL if absent. */
 static char *schema_text(size_t *len) {
-    const bb_mech_Statement *st = (const bb_mech_Statement *)busbar_plugin_door()->statement;
+    bb_raw_out o = t_out(64);
+    const uint8_t *body;
+    uint32_t n;
     char *text = NULL;
-    if (st->settings_schema.fmt == BB_MECH_BLOB_JSON && st->settings_schema.len > 0 &&
-        st->settings_schema.flags == 0) {
-        text = malloc(st->settings_schema.len + 1);
+    if (busbar_plugin()->describe(t_host(), &o) == BB_OK &&
+        t_only(&o, BB_TAG_D_SCHEMA, &body, &n)) {
+        text = malloc((size_t)n + 1);
         if (text == NULL) {
             exit(2);
         }
-        memcpy(text, st->settings_schema.ptr, st->settings_schema.len);
-        text[st->settings_schema.len] = '\0';
-        *len = st->settings_schema.len;
+        memcpy(text, body, n);
+        text[n] = '\0';
+        *len = n;
     }
+    t_free(&o);
     return text;
 }
 
@@ -112,7 +126,7 @@ static int self_check(void) {
     size_t schema_len = 0;
     schema = schema_text(&schema_len);
     if (schema == NULL || schema_len == 0) {
-        fprintf(stderr, "FAIL schema: the Statement states no settings schema\n");
+        fprintf(stderr, "FAIL schema: describe publishes no D_SCHEMA record\n");
         return 1;
     }
     expect_marker(schema, "\"$schema\": \"https://json-schema.org/draft/2020-12/schema\"");

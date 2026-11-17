@@ -2,25 +2,30 @@
  * SPDX-License-Identifier: Apache-2.0
  * Copyright (C) 2026 Busbar Inc and contributors
  *
- * busbar-secret-c: a secret plugin written in C from busbar_plugin.h alone (mechanism 2, secret kind
- * abi 2). It exports the one symbol, busbar_plugin_door, answering a door whose Statement states the
- * settings schema and the `declares` extension, and whose secret table answers:
- *   validate  judge the settings (no instance); FAILED names why.
- *   open      judge the settings, keep a copy, answer the instance. FAILED names why.
- *   resolve   decode the named material straight into the host's secret buffer (a BLOB_SECRET blob in
- *             it, no lease). Every failure is FAILED with an error_kind: an unknown name NOT_FOUND, a
- *             malformed reference INVALID. A buffer too small is FAILED with `needed`, the host calls
- *             again with that much; nothing is written then.
- *   check     judge one reference's grammar at config time (it replaces the old reference schema).
- *   refresh   REFUSED: a changed configuration opens a new instance. retire, tick, drive: no-ops.
- *   cancel    the secret kind's ABORTED disposition (resolve never pends). release: no lease is held.
- *   close     wipes and frees the instance.
- * The Statement's REWRITE_ALIAS "secret-c" keeps `module: secret-c` selecting it.
+ * busbar-secret-c: a secret plugin written in C from busbar_plugin.h alone (ABI-MIN3-INTERFACE §7.8,
+ * mechanism 2, secret kind abi 2). Its answers are the normative C answers of §7.8:
+ *   describe  D_METHODS(M_RESOLVE), one D_SCHEMA (the settings schema), one D_REF_SCHEMA (the reference
+ *             schema); no D_SUGAR, no D_ERRORS.
+ *   open      DRY_RUN: judge the settings, BB_OK with no records. Else keep a copy of the settings and
+ *             answer one INSTANCE. A refusal is REFUSED CONFIG naming why. There is no `migrate` entry
+ *             (round 31): this plugin has no old formats, so its `open` answers no CONFIG, and a 1.5.x
+ *             config naming `secret-c` opens unedited.
+ *   resolve   the request is one CONFIG record holding the reference's `settings` (§8.2, the loader's
+ *             encode_reference); a request that is not is REFUSED INVALID, as a reference that is not an
+ *             object is. One VALUE (the decoded material) written straight into the answer; an unknown name is
+ *             REFUSED NOT_FOUND, a malformed reference REFUSED INVALID; every failure goes through bb_fail,
+ *             which zeroes what was written first.
+ *   resume    FAULT (it never answers NEED). cancel: BB_OK, a no-op. close: wipes and frees the instance.
+ * Its stamp says crypto "external" and former_names is "secret-c" (§12.10 item 2), so `module: secret-c`
+ * still selects it; the REWRITE_ALIAS statement of the old door is gone.
  */
 #include "busbar_plugin.h"
 
+#include <limits.h> /* on glibc it pulls in <features.h>, which defines __GLIBC__; musl defines no marker */
 #include <stdlib.h>
-#include <string.h>
+#if defined(__APPLE__) && defined(__MACH__)
+#include <TargetConditionals.h>
+#endif
 
 #if defined(_WIN32)
 #define PLUGIN_EXPORT __declspec(dllexport)
@@ -39,6 +44,63 @@
 #define MATERIAL_CAP 1024
 
 #define DEPTH_CAP 32
+
+/* The stamp's target, from the closed table of ABI-1.6.0 §2.3.2 (the header carries none): one of the
+ * five canonical <arch>-<os>-<env> spellings the loader composes for itself, else no build at all. */
+#if defined(__x86_64__) && defined(__linux__) && defined(__GLIBC__) && !defined(__UCLIBC__)
+#define STAMP_TARGET "x86_64-linux-gnu"
+#elif defined(__aarch64__) && defined(__linux__) && defined(__GLIBC__) && !defined(__UCLIBC__)
+#define STAMP_TARGET "aarch64-linux-gnu"
+#elif defined(__x86_64__) && defined(__APPLE__) && defined(__MACH__) && defined(TARGET_OS_OSX) &&   \
+    TARGET_OS_OSX
+#define STAMP_TARGET "x86_64-macos-none"
+#elif defined(__aarch64__) && defined(__APPLE__) && defined(__MACH__) && defined(TARGET_OS_OSX) &&  \
+    TARGET_OS_OSX
+#define STAMP_TARGET "aarch64-macos-none"
+#elif defined(_WIN64) && defined(_M_X64) && defined(_MSC_VER)
+#define STAMP_TARGET "x86_64-windows-msvc"
+#else
+#error "busbar: unsupported plugin target"
+#endif
+
+/* The build id: the release builder passes the 32 bytes as -DBB_BUILD_ID_BYTES=0x..,0x..; without it the
+ * id is zero and the stamp says STAMP_LOCAL_BUILD (1). */
+#ifdef BB_BUILD_ID_BYTES
+_Static_assert(sizeof((unsigned char[]){ BB_BUILD_ID_BYTES }) == 32, "BB_BUILD_ID_BYTES names 32 bytes");
+#define STAMP_FLAGS 0u
+#define STAMP_BUILD_ID { BB_BUILD_ID_BYTES }
+#else
+#define STAMP_FLAGS 1u
+#define STAMP_BUILD_ID { 0 }
+#endif
+
+#define STAMP_NAME "busbar-secret-c"
+#define STAMP_VERSION "1.6.0" /* there is no Cargo here: bump it by hand at release */
+_Static_assert(sizeof STAMP_NAME - 1 <= 64, "the stamp name fits its 64 bytes");
+_Static_assert(sizeof STAMP_VERSION - 1 <= 32, "the stamp version fits its 32 bytes");
+_Static_assert(sizeof STAMP_TARGET - 1 <= 32, "the stamp target fits its 32 bytes");
+
+/* Magic and crypto fill their fields exactly, with no NUL, so they are spelled byte by byte. */
+static const bb_stamp STAMP = {
+    .magic = { 'B', 'U', 'S', 'B', 'A', 'R', 0, 'P', 'L', 'U', 'G', 'S', 'T', 'A', 'M', 'P' },
+    .format = 2,
+    .size = (uint32_t)sizeof(bb_stamp),
+    .kind = BB_KIND_SECRET,
+    .kind_abi = BB_SECRET_ABI,
+    .mechanism = BB_MECHANISM,
+    .flags = STAMP_FLAGS,
+    .layout = BB_SECRET_FP,
+    .mechanism_layout = BB_CORE_FP,
+    .semantic = BB_SECRET_FP,
+    .mechanism_semantic = BB_CORE_FP,
+    .engine_min = { 1, 6, 0, 0 },
+    .engine_max = { 1, 6, 0xFFFF, 0 },
+    .name = STAMP_NAME,
+    .version = STAMP_VERSION,
+    .target = STAMP_TARGET,
+    .build_id = STAMP_BUILD_ID,
+    .crypto = { 'e', 'x', 't', 'e', 'r', 'n', 'a', 'l' },
+};
 
 /* The settings schema (D_SCHEMA), as JSON bytes. */
 static const uint8_t SETTINGS_SCHEMA[] =
@@ -75,6 +137,27 @@ static const uint8_t SETTINGS_SCHEMA[] =
     "}\n"
     ;
 
+/* The reference schema (D_REF_SCHEMA, required for a secret, §8.2): a reference names one `values`
+ * entry and nothing else. Its 1.5.x rules, unchanged. */
+static const uint8_t REFERENCE_SCHEMA[] =
+    "{\n"
+    "  \"$schema\": \"https://json-schema.org/draft/2020-12/schema\",\n"
+    "  \"type\": \"object\",\n"
+    "  \"additionalProperties\": false,\n"
+    "  \"required\": [\n"
+    "    \"name\"\n"
+    "  ],\n"
+    "  \"properties\": {\n"
+    "    \"name\": {\n"
+    "      \"type\": \"string\",\n"
+    "      \"minLength\": 1,\n"
+    "      \"description\": \"The `values` name whose secret string is served.\"\n"
+    "    }\n"
+    "  },\n"
+    "  \"x-maxJsonDepth\": " TEXT(DEPTH_CAP) ",\n"
+    "  \"description\": \"A reference names one of the instance's `values`, once.\"\n"
+    "}\n"
+    ;
 
 /* One open instance: its settings, as given, and nothing else. It is never written after open, so
  * concurrent resolves on it need no lock. */
@@ -799,6 +882,41 @@ static enum reference_shape reference_name(const uint8_t *ptr, size_t len, struc
     return count == 1 ? REF_NAMED : REF_NAME_TWICE;
 }
 
+/* Appends one record of len body bytes to the answer, growing it through h->grow (never realloc: the
+ * host zeroes the old block), and answers the body for the caller to fill, so a material is decoded
+ * straight into the answer and never through a buffer of this plugin. NULL when it does not fit. */
+static uint8_t *reserve_record(const bb_host *h, bb_raw_out *o, uint16_t tag, size_t len) {
+    size_t need;
+    bb_rec_head head;
+    uint8_t *at;
+    if (len > (size_t)UINT32_MAX - 7u) {
+        return 0;
+    }
+    need = sizeof head + ((len + 7u) & ~(size_t)7u);
+    if (o->cap - o->len < need && !h->grow(h->ctx, o, need)) {
+        return 0;
+    }
+    head.tag = tag;
+    head._r = 0;
+    head.len = (uint32_t)len;
+    at = o->ptr + o->len;
+    memcpy(at, &head, sizeof head);
+    memset(at + sizeof head + len, 0, need - sizeof head - len);
+    o->len += need;
+    return at + sizeof head;
+}
+
+static bb_status sc_describe(const bb_host *h, bb_raw_out *out) {
+    bb_mask_rec methods = { BB_SECRET_REQUIRED };
+    if (!bb_put(h, out, BB_TAG_D_METHODS, &methods, (uint32_t)sizeof methods) ||
+        !bb_put(h, out, BB_TAG_D_SCHEMA, SETTINGS_SCHEMA, (uint32_t)(sizeof SETTINGS_SCHEMA - 1)) ||
+        !bb_put(h, out, BB_TAG_SECRET_D_REF_SCHEMA, REFERENCE_SCHEMA,
+                (uint32_t)(sizeof REFERENCE_SCHEMA - 1))) {
+        return bb_fail(h, out, BB_FAILED, BB_F_INTERNAL, "describe: the answer does not fit");
+    }
+    return BB_OK;
+}
+
 #ifdef BUSBAR_SECRET_C_UNIT
 static int last_close_wiped = -1;
 #endif
@@ -821,398 +939,175 @@ static void wipe_and_free(struct instance *s) {
     free(s);
 }
 
-/* ---- the door: busbar_plugin_door, the one symbol, and the secret kind's table ---- */
-
-static size_t min_size(size_t a, size_t b) {
-    return a < b ? a : b;
-}
-
-static uint32_t frame_size(const void *frame) {
-    uint32_t n;
-    memcpy(&n, frame, sizeof n);
-    return n;
-}
-
-static uint32_t frame_op(const void *in) {
-    uint32_t n;
-    memcpy(&n, (const uint8_t *)in + offsetof(bb_mech_InHead, op), sizeof n);
-    return n;
-}
-
-/* The host's frames, read through private copies (an `in` is never read past its own `size`, an
- * absent tail reads as zero, an `out` is written back at most its own `size`). 0 when the call is
- * malformed: the `out` then reads FAULT. */
-static int enter(const void *in, void *out, uint32_t op, void *li, size_t li_n, void *lo,
-                 size_t lo_n) {
-    uint32_t in_n, out_n;
-    if (out == 0 || (out_n = frame_size(out)) < sizeof(bb_mech_OutHead)) {
-        return 0;
+static bb_status sc_open(const bb_host *h, bb_bytes config, uint32_t flags, bb_raw_out *out) {
+    struct instance *s;
+    bb_instance_rec rec;
+    const char *why = settings_refusal(config.ptr, config.len);
+    if (why != 0) {
+        return bb_fail(h, out, BB_REFUSED, BB_R_CONFIG, why);
     }
-    if (in == 0 || (in_n = frame_size(in)) < sizeof(bb_mech_InHead) || frame_op(in) != op) {
-        ((uint8_t *)out)[offsetof(bb_mech_OutHead, outcome)] = BB_MECH_Outcome_Fault;
-        return 0;
+    if (flags & BB_OPEN_DRY_RUN) {
+        return BB_OK;
     }
-    memset(li, 0, li_n);
-    memcpy(li, in, min_size(in_n, li_n));
-    memset(lo, 0, lo_n);
-    memcpy(lo, out, min_size(out_n, lo_n));
-    return 1;
-}
-
-/* Seals the answer: the head's size and outcome (mirroring the return value), then the host's
- * `out` receives as much of it as the host's frame holds. */
-static bb_mech_RawOutcome answer(void *out, void *lo, size_t lo_n, bb_mech_RawOutcome outcome) {
-    uint32_t out_n = frame_size(out);
-    uint32_t size = (uint32_t)lo_n;
-    memcpy(lo, &size, sizeof size);
-    ((uint8_t *)lo)[offsetof(bb_mech_OutHead, outcome)] = outcome;
-    memcpy(out, lo, min_size(out_n, lo_n));
-    return outcome;
-}
-
-static void say(bb_mech_OutHead *head, const char *text, size_t len) {
-    head->error.ptr = (const uint8_t *)text;
-    head->error.len = len;
+    s = malloc(sizeof *s + config.len);
+    if (s == 0) {
+        return bb_fail(h, out, BB_FAILED, BB_F_INTERNAL, "open: out of memory");
+    }
+    memcpy(s->settings, config.ptr, config.len);
+    s->settings_len = config.len;
+    rec.inst = (uint64_t)(uintptr_t)s;
+    if (!bb_put(h, out, BB_TAG_INSTANCE, &rec, (uint32_t)sizeof rec)) {
+        wipe_and_free(s);
+        return bb_fail(h, out, BB_FAILED, BB_F_INTERNAL, "open: the instance record does not fit");
+    }
+    return BB_OK;
 }
 
 /* Every refusal text is a literal or a static array (a pointer would not compile). */
-#define SAY(head, text) say(head, text, TEXT_LEN(text))
+#define invalid(h, o, text) bb_fail(h, o, BB_REFUSED, BB_R_INVALID, (text) + 0 * TEXT_LEN(text))
+#define not_found(h, o, text) bb_fail(h, o, BB_REFUSED, BB_R_NOT_FOUND, (text) + 0 * TEXT_LEN(text))
+#define internal(h, o, text) bb_fail(h, o, BB_FAILED, BB_F_INTERNAL, (text) + 0 * TEXT_LEN(text))
 
-static const char NOT_REFRESHED[] =
-    "refresh: this instance is not refreshed; a changed configuration applies when it is opened again";
-static const char NO_SUCH_LEASE[] = "release: no such lease";
-
-/* validate: judge the settings, pure, with no instance. FAILED names why. */
-static bb_mech_RawOutcome sc_validate(void *inst, const void *in, void *out) {
-    bb_mech_ValidateIn i;
-    bb_mech_OutHead o;
-    const char *why;
-    (void)inst;
-    if (!enter(in, out, BB_MECH_SLOT_VALIDATE, &i, sizeof i, &o, sizeof o)) {
-        return BB_MECH_Outcome_Fault;
+/* The reference's `settings` object inside a resolve request: the request leads with one CONFIG record
+ * whose body is the object (§8.2; the loader writes it with encode_reference), read by the records rules
+ * of §3 (reserved half zero, the padded body inside the request, the pad zero). 0 when the request does
+ * not lead with such a record: it then carries no settings object at all. */
+static int reference_settings(bb_bytes request, bb_bytes *settings) {
+    bb_rec_head head;
+    uint64_t padded, k;
+    if (request.ptr == 0 || request.len < sizeof head) {
+        return 0;
     }
-    why = settings_refusal(i.settings.ptr, i.settings.len);
-    if (why != 0) {
-        say(&o, why, strlen(why));
-        return answer(out, &o, sizeof o, BB_MECH_Outcome_Failed);
+    memcpy(&head, request.ptr, sizeof head);
+    if (head.tag != BB_TAG_CONFIG || head._r != 0) {
+        return 0;
     }
-    return answer(out, &o, sizeof o, BB_MECH_Outcome_Ready);
-}
-
-/* open: judge and keep a copy of the settings; a refusal is FAILED naming why. */
-static bb_mech_RawOutcome sc_open(void *inst, const void *in, void *out) {
-    bb_mech_OpenIn i;
-    bb_mech_OpenOut o;
-    struct instance *s;
-    const char *why;
-    (void)inst;
-    if (!enter(in, out, BB_MECH_SLOT_OPEN, &i, sizeof i, &o, sizeof o)) {
-        return BB_MECH_Outcome_Fault;
+    padded = ((uint64_t)head.len + 7u) & ~(uint64_t)7u;
+    if (padded > (uint64_t)(request.len - sizeof head)) {
+        return 0;
     }
-    why = settings_refusal(i.settings.ptr, i.settings.len);
-    if (why != 0) {
-        say(&o.head, why, strlen(why));
-        return answer(out, &o, sizeof o, BB_MECH_Outcome_Failed);
-    }
-    s = malloc(sizeof *s + i.settings.len);
-    if (s == 0) {
-        SAY(&o.head, "open: out of memory");
-        return answer(out, &o, sizeof o, BB_MECH_Outcome_Failed);
-    }
-    memcpy(s->settings, i.settings.ptr, i.settings.len);
-    s->settings_len = i.settings.len;
-    o.instance = s;
-    return answer(out, &o, sizeof o, BB_MECH_Outcome_Ready);
-}
-
-/* refresh: a changed configuration opens a new instance; this one is not refreshed. */
-static bb_mech_RawOutcome sc_refresh(void *inst, const void *in, void *out) {
-    bb_mech_RefreshIn i;
-    bb_mech_OutHead o;
-    (void)inst;
-    if (!enter(in, out, BB_MECH_SLOT_REFRESH, &i, sizeof i, &o, sizeof o)) {
-        return BB_MECH_Outcome_Fault;
-    }
-    SAY(&o, NOT_REFRESHED);
-    return answer(out, &o, sizeof o, BB_MECH_Outcome_Refused);
-}
-
-static bb_mech_RawOutcome sc_retire(void *inst, const void *in, void *out) {
-    bb_mech_GenIn i;
-    bb_mech_OutHead o;
-    (void)inst;
-    if (!enter(in, out, BB_MECH_SLOT_RETIRE, &i, sizeof i, &o, sizeof o)) {
-        return BB_MECH_Outcome_Fault;
-    }
-    return answer(out, &o, sizeof o, BB_MECH_Outcome_Ready);
-}
-
-static bb_mech_RawOutcome sc_tick(void *inst, const void *in, void *out) {
-    bb_mech_TickIn i;
-    bb_mech_TickOut o;
-    (void)inst;
-    if (!enter(in, out, BB_MECH_SLOT_TICK, &i, sizeof i, &o, sizeof o)) {
-        return BB_MECH_Outcome_Fault;
-    }
-    o.next_tick_ns = 0;
-    return answer(out, &o, sizeof o, BB_MECH_Outcome_Ready);
-}
-
-static bb_mech_RawOutcome sc_drive(void *inst, const void *in, void *out) {
-    bb_mech_DriveIn i;
-    bb_mech_OutHead o;
-    (void)inst;
-    if (!enter(in, out, BB_MECH_SLOT_DRIVE, &i, sizeof i, &o, sizeof o)) {
-        return BB_MECH_Outcome_Fault;
-    }
-    return answer(out, &o, sizeof o, BB_MECH_Outcome_Ready);
-}
-
-/* cancel: resolve never pends, so there is nothing to abort. */
-static bb_mech_RawOutcome sc_cancel(void *inst, const void *in, void *out) {
-    bb_mech_CancelIn i;
-    bb_mech_CancelOut o;
-    (void)inst;
-    if (!enter(in, out, BB_MECH_SLOT_CANCEL, &i, sizeof i, &o, sizeof o)) {
-        return BB_MECH_Outcome_Fault;
-    }
-    o.disposition = BB_SECRET_CANCEL_ABORTED;
-    return answer(out, &o, sizeof o, BB_MECH_Outcome_Ready);
-}
-
-/* release: resolve hands no lease (the material goes into the host's buffer), so none is known. */
-static bb_mech_RawOutcome sc_release(void *inst, const void *in, void *out) {
-    bb_mech_ReleaseIn i;
-    bb_mech_OutHead o;
-    (void)inst;
-    if (!enter(in, out, BB_MECH_SLOT_RELEASE, &i, sizeof i, &o, sizeof o)) {
-        return BB_MECH_Outcome_Fault;
-    }
-    SAY(&o, NO_SUCH_LEASE);
-    return answer(out, &o, sizeof o, BB_MECH_Outcome_Refused);
-}
-
-/* close: wipes and frees the instance. */
-static bb_mech_RawOutcome sc_close(void *inst, const void *in, void *out) {
-    bb_mech_InHead i;
-    bb_mech_OutHead o;
-    if (!enter(in, out, BB_MECH_SLOT_CLOSE, &i, sizeof i, &o, sizeof o)) {
-        return BB_MECH_Outcome_Fault;
-    }
-    if (inst == 0) {
-        return answer(out, &o, sizeof o, BB_MECH_Outcome_Fault);
-    }
-    wipe_and_free((struct instance *)inst);
-    return answer(out, &o, sizeof o, BB_MECH_Outcome_Ready);
-}
-
-/* The reference's grammar, judged once for `check` and `resolve`: 1 with the decoded name, else 0
- * with the refusal's text and its error kind. */
-struct refusal {
-    const char *text;
-    size_t len;
-    uint32_t kind;
-};
-
-#define REFUSE(why, k, message)                                                                    \
-    ((why)->text = (message), (why)->len = TEXT_LEN(message), (why)->kind = (k), 0)
-
-
-static int judge_reference(const uint8_t *ptr, size_t len, uint8_t *name, size_t cap,
-                           size_t *name_len, struct refusal *why) {
-    enum reference_shape shape;
-    struct cursor c, probe;
-    if (len == 0) {
-        return REFUSE(why, BB_SECRET_ERROR_KIND_INVALID, MISSING_NAME);
-    }
-    if (!one_object(ptr, len)) {
-        if (ptr != 0) {
-            c.p = ptr;
-            c.end = ptr + len;
-            ws(&c);
-            if (c.p < c.end && *c.p == '{') {
-                return REFUSE(why, BB_SECRET_ERROR_KIND_INVALID, BAD_REFERENCE_OBJECT);
-            }
+    for (k = head.len; k < padded; k++) {
+        if (request.ptr[sizeof head + k] != 0) {
+            return 0;
         }
-        return REFUSE(why, BB_SECRET_ERROR_KIND_INVALID, "secret settings are not a JSON object");
     }
-    shape = reference_name(ptr, len, &c);
-    if (shape == REF_NO_NAME) {
-        return REFUSE(why, BB_SECRET_ERROR_KIND_INVALID, MISSING_NAME);
-    }
-    if (shape == REF_OTHER_KEY) {
-        return REFUSE(why, BB_SECRET_ERROR_KIND_INVALID,
-                      "c secret reference names only settings.name (fail-closed)");
-    }
-    if (shape == REF_NAME_TWICE) {
-        return REFUSE(why, BB_SECRET_ERROR_KIND_INVALID,
-                      "c secret reference names settings.name once (fail-closed)");
-    }
-    probe = c;
-    if (!string(&c, name, cap, name_len)) {
-        /* A well-formed name longer than any kept name names nothing kept. */
-        if (string(&probe, 0, 0, name_len)) {
-            return REFUSE(why, BB_SECRET_ERROR_KIND_NOT_FOUND, NO_SUCH_NAME);
-        }
-        return REFUSE(why, BB_SECRET_ERROR_KIND_INVALID, MISSING_NAME);
-    }
-    if (*name_len == 0) {
-        return REFUSE(why, BB_SECRET_ERROR_KIND_INVALID,
-                      "`name` in secret reference settings must not be blank");
-    }
+    settings->ptr = request.ptr + sizeof head;
+    settings->len = head.len;
     return 1;
 }
 
-/* A failed resolve: the error kind and its text, nothing written to the host's buffer. */
-static bb_mech_RawOutcome resolve_failed(void *out, bb_secret_ResolveOut *o, uint32_t kind,
-                                         const char *text, size_t len) {
-    o->error_kind = kind;
-    say(&o->head, text, len);
-    return answer(out, o, sizeof *o, BB_MECH_Outcome_Failed);
-}
-
-#define FAILED_WITH(out, o, kind, text) resolve_failed(out, o, kind, text, TEXT_LEN(text))
-
-/* resolve: the material, decoded straight into the host's secret buffer. Too short a buffer is
- * FAILED with `needed` (the host calls again with that much); every other failure is FAILED with
- * its error kind, and the buffer is left as it was found. */
-static bb_mech_RawOutcome sc_resolve(void *inst, const void *in, void *out) {
-    bb_secret_ResolveIn i;
-    bb_secret_ResolveOut o;
+static bb_status sc_resolve(const void *inst, const bb_host *h, bb_bytes request, bb_raw_out *out) {
     const struct instance *s = inst;
     uint8_t name[MATERIAL_CAP];
-    size_t name_len = 0, len = 0, got = 0, cap;
-    struct refusal why = { 0, 0, 0 };
+    uint8_t *body;
+    size_t name_len = 0, len = 0, got = 0;
+    enum reference_shape shape;
     struct cursor c, probe;
-    if (!enter(in, out, BB_SECRET_SLOT_RESOLVE, &i, sizeof i, &o, sizeof o)) {
-        return BB_MECH_Outcome_Fault;
-    }
+    bb_bytes reference;
     if (s == 0) {
-        return answer(out, &o, sizeof o, BB_MECH_Outcome_Fault);
+        return BB_FAULT;
     }
-    if (!judge_reference(i.settings.ptr, i.settings.len, name, sizeof name, &name_len, &why)) {
-        return resolve_failed(out, &o, why.kind, why.text, why.len);
+    if (!reference_settings(request, &reference)) {
+        return invalid(h, out, "secret settings are not a JSON object");
     }
+    if (reference.len == 0) {
+        return invalid(h, out, MISSING_NAME);
+    }
+    if (!one_object(reference.ptr, reference.len)) {
+        if (reference.ptr != 0) {
+            c.p = reference.ptr;
+            c.end = reference.ptr + reference.len;
+            ws(&c);
+            if (c.p < c.end && *c.p == '{') {
+                return invalid(h, out, BAD_REFERENCE_OBJECT);
+            }
+        }
+        return invalid(h, out, "secret settings are not a JSON object");
+    }
+    shape = reference_name(reference.ptr, reference.len, &c);
+    if (shape == REF_NO_NAME) {
+        return invalid(h, out, MISSING_NAME);
+    }
+    if (shape == REF_OTHER_KEY) {
+        return invalid(h, out, "c secret reference names only settings.name (fail-closed)");
+    }
+    if (shape == REF_NAME_TWICE) {
+        return invalid(h, out, "c secret reference names settings.name once (fail-closed)");
+    }
+    probe = c;
+    if (!string(&c, name, sizeof name, &name_len)) {
+        /* A well-formed name longer than any kept name names nothing kept. */
+        if (string(&probe, 0, 0, &name_len)) {
+            return not_found(h, out, NO_SUCH_NAME);
+        }
+        return invalid(h, out, MISSING_NAME);
+    }
+    if (name_len == 0) {
+        return invalid(h, out, "`name` in secret reference settings must not be blank");
+    }
+
     c.p = s->settings;
     c.end = s->settings + s->settings_len;
     ws(&c);
     c.p++;
     if (!member(&c, (const uint8_t *)"values", sizeof "values" - 1)) {
-        return FAILED_WITH(out, &o, BB_SECRET_ERROR_KIND_INTERNAL,
-                           "resolve: the kept settings lost `values`");
+        return internal(h, out, "resolve: the kept settings lost `values`");
     }
     c.p++;
     if (!member(&c, name, name_len)) {
-        return FAILED_WITH(out, &o, BB_SECRET_ERROR_KIND_NOT_FOUND, NO_SUCH_NAME);
+        return not_found(h, out, NO_SUCH_NAME);
     }
     probe = c;
     if (!string(&probe, 0, 0, &len)) {
-        return FAILED_WITH(out, &o, BB_SECRET_ERROR_KIND_INTERNAL,
-                           "resolve: the kept settings hold a malformed value");
+        return internal(h, out, "resolve: the kept settings hold a malformed value");
     }
     if (len == 0) {
-        return FAILED_WITH(out, &o, BB_SECRET_ERROR_KIND_INVALID,
-                           "the material is EMPTY; a secret must be non-empty (fail-closed)");
+        return invalid(h, out, "the material is EMPTY; a secret must be non-empty (fail-closed)");
     }
-    cap = i.secret_buf != 0 ? i.secret_cap : 0;
-    if (len > cap) {
-        o.needed = len;
-        SAY(&o.head, "resolve: the secret buffer is too small; call again with `needed` bytes");
-        return answer(out, &o, sizeof o, BB_MECH_Outcome_Failed);
+    body = reserve_record(h, out, BB_TAG_SECRET_VALUE, len);
+    if (body == 0) {
+        return internal(h, out, "resolve: the value does not fit the answer");
     }
     if ((size_t)(probe.p - c.p) == len + 2) {
         /* Every escape decodes shorter than it is written, so a material as long as its quoted text
          * between the quotes has none: it is its own decoding, which the probe validated. */
-        memcpy(i.secret_buf, c.p + 1, len);
-    } else if (!string(&c, i.secret_buf, len, &got) || got != len) {
-        zero(i.secret_buf, len);
-        return FAILED_WITH(out, &o, BB_SECRET_ERROR_KIND_INTERNAL,
-                           "resolve: the material did not decode into the buffer");
+        memcpy(body, c.p + 1, len);
+    } else if (!string(&c, body, len, &got) || got != len) {
+        /* bb_fail zeroes the record written so far, with the rest of the answer. */
+        return internal(h, out, "resolve: the material did not decode into the answer");
     }
-    o.secret.ptr = i.secret_buf;
-    o.secret.len = len;
-    o.secret.fmt = BB_MECH_BLOB_OCTETS;
-    o.secret.flags = BB_MECH_BLOB_SECRET;
-    o.error_kind = BB_SECRET_ERROR_KIND_UNSET;
-    return answer(out, &o, sizeof o, BB_MECH_Outcome_Ready);
+    return BB_OK;
 }
 
-/* check: judge one reference's grammar at config time (pure, no instance). A name that is merely
- * unknown or too long passes: only the instance can say what it holds. */
-static bb_mech_RawOutcome sc_check(void *inst, const void *in, void *out) {
-    bb_secret_CheckIn i;
-    bb_mech_OutHead o;
-    uint8_t name[MATERIAL_CAP];
-    size_t name_len = 0;
-    struct refusal why = { 0, 0, 0 };
+static bb_status sc_resume(const void *inst, const bb_host *h, bb_token tok, bb_bytes results,
+                           bb_raw_out *out) {
     (void)inst;
-    if (!enter(in, out, BB_SECRET_SLOT_CHECK, &i, sizeof i, &o, sizeof o)) {
-        return BB_MECH_Outcome_Fault;
-    }
-    if (!judge_reference(i.settings.ptr, i.settings.len, name, sizeof name, &name_len, &why) &&
-        why.kind != BB_SECRET_ERROR_KIND_NOT_FOUND) {
-        say(&o, why.text, why.len);
-        return answer(out, &o, sizeof o, BB_MECH_Outcome_Failed);
-    }
-    return answer(out, &o, sizeof o, BB_MECH_Outcome_Ready);
+    (void)h;
+    (void)tok;
+    (void)results;
+    (void)out;
+    return BB_FAULT; /* it never answers NEED */
 }
 
-#define NAME_LITERAL "busbar-secret-c"
-#define VERSION_LITERAL "1.6.0" /* there is no Cargo here: bump it by hand at release */
-#define ABI_STR(literal) { (const uint8_t *)(literal), sizeof(literal) - 1 }
+static bb_status sc_cancel(const void *inst, bb_token tok) {
+    (void)inst;
+    (void)tok;
+    return BB_OK;
+}
 
-/* The Statement's extensions: one entry, `declares`, whose value is declares.json (`{}`): a u16
- * LE key length, the key, a u32 LE value length, the value. */
-static const uint8_t EXTENSIONS[] = { 8, 0, 'd', 'e', 'c', 'l', 'a', 'r', 'e', 's',
-                                      2, 0, 0, 0, '{', '}' };
+static bb_status sc_close(const void *inst) {
+    if (inst == 0) {
+        return BB_FAULT;
+    }
+    wipe_and_free((struct instance *)(uintptr_t)inst);
+    return BB_OK;
+}
 
-/* `module: secret-c`, this plugin's name before the door, still selects it. */
-static const bb_mech_Rewrite REWRITES[] = {
-    { .class_ = BB_MECH_REWRITE_ALIAS, .from = ABI_STR("secret-c") },
-};
+static const bb_secret_vt VT = { sc_resolve };
 
-static const bb_mech_Statement STATEMENT = {
-    .size = (uint32_t)sizeof(bb_mech_Statement),
-    .kind = BB_MECH_KindCode_Secret,
-    .kind_abi = BB_SECRET_ABI_VERSION,
-    .max_inflight = 64,
-    .name = ABI_STR(NAME_LITERAL),
-    .version = ABI_STR(VERSION_LITERAL),
-    .extensions = { EXTENSIONS, sizeof EXTENSIONS, BB_MECH_BLOB_OCTETS, 0 },
-    .settings_schema = { SETTINGS_SCHEMA, sizeof SETTINGS_SCHEMA - 1, BB_MECH_BLOB_JSON, 0 },
-    .rewrites = REWRITES,
-    .rewrites_len = sizeof REWRITES / sizeof REWRITES[0],
-};
-
-_Static_assert(sizeof NAME_LITERAL - 1 <= BB_MECH_MAX_TEXT, "the name is bounded text");
-
-static const bb_secret_Ops OPS = {
-    .head = {
-        .size = (uint32_t)sizeof(bb_secret_Ops),
-        .slots = BB_SECRET_SLOTS,
-        .validate = sc_validate,
-        .open = sc_open,
-        .refresh = sc_refresh,
-        .retire = sc_retire,
-        .tick = sc_tick,
-        .drive = sc_drive,
-        .cancel = sc_cancel,
-        .release = sc_release,
-        .close = sc_close,
-    },
-    .resolve = sc_resolve,
-    .check = sc_check,
-};
-
-static const bb_mech_Door DOOR = {
-    .magic = BB_MECH_DOOR_MAGIC,
-    .mechanism_version = BB_MECH_MECHANISM_VERSION,
-    .size = (uint32_t)sizeof(bb_mech_Door),
-    .kind = BB_MECH_KindCode_Secret,
-    .kind_abi = BB_SECRET_ABI_VERSION,
-    .statement = &STATEMENT,
-    .ops = &OPS.head,
-    .layout = BB_SECRET_LAYOUT_FINGERPRINT,
+static const bb_plugin PLUGIN = {
+    &STAMP,   &VT,       sc_describe, sc_open, sc_resume, sc_cancel, sc_close,
+    { (const uint8_t *)"secret-c", sizeof "secret-c" - 1 },
 };
 
 #ifdef BUSBAR_SECRET_C_UNIT
@@ -1247,8 +1142,8 @@ int busbar_secret_c_last_close_wiped(void) {
 }
 #endif
 
-/* The one exported symbol. */
-PLUGIN_EXPORT const bb_mech_Door *busbar_plugin_door(void);
-PLUGIN_EXPORT const bb_mech_Door *busbar_plugin_door(void) {
-    return &DOOR;
+/* The one exported symbol (§7.1). */
+PLUGIN_EXPORT const bb_plugin *busbar_plugin(void);
+PLUGIN_EXPORT const bb_plugin *busbar_plugin(void) {
+    return &PLUGIN;
 }
