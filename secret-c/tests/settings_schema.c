@@ -1,8 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-/* A focused schema/open probe, driven through the MIN-3 entries by the C test host (host.h). CI builds
- * each test as one translation unit, so the plugin source joins this file. With no arguments it runs
- * every schema/parser pair itself; `--schema` prints the D_SCHEMA record and `--validate <settings>`
- * runs open DRY_RUN (the old `validate`): both keep the single-shot probe modes. */
+/* The D_SCHEMA record against the plugin's own parser, driven through the MIN-3 entries by the C test
+ * host (host.h): the schema's markers, and each schema/parser pair through open DRY_RUN. CI builds
+ * each test as one translation unit, so the plugin source joins this file. */
 #define _POSIX_C_SOURCE 200809L
 #include "busbar_plugin.h"
 
@@ -12,14 +11,14 @@
 /* 0 when open DRY_RUN accepts these bytes (BB_OK, no records); 1 when it refuses (exactly one FAIL,
  * REFUSED CONFIG); 2 for any other answer. */
 static int validate_text(const char *text, size_t len) {
-    bb_raw_out o = t_out(64);
+    bb_raw_out o = t_out(BB_RAW_OUT_MIN);
     bb_bytes config;
     uint32_t status = 0, code = 0;
     char why[256];
     int r;
     config.ptr = (const uint8_t *)text;
     config.len = len;
-    bb_status s = busbar_plugin()->open(t_host(), config, BB_OPEN_DRY_RUN, &o);
+    bb_status s = t_open(busbar_plugin(), config, BB_OPEN_DRY_RUN, &o);
     if (s == BB_OK) {
         r = o.len == 0 ? 0 : 2;
     } else if (s == BB_REFUSED && t_fail(&o, &status, &code, why, sizeof why) &&
@@ -34,11 +33,11 @@ static int validate_text(const char *text, size_t len) {
 
 /* The D_SCHEMA record of describe, copied into a fresh NUL-ended block (caller frees); NULL if absent. */
 static char *schema_text(size_t *len) {
-    bb_raw_out o = t_out(64);
+    bb_raw_out o = t_out(BB_RAW_OUT_MIN);
     const uint8_t *body;
     uint32_t n;
     char *text = NULL;
-    if (busbar_plugin()->describe(t_host(), &o) == BB_OK &&
+    if (t_describe(busbar_plugin(), &o) == BB_OK &&
         t_only(&o, BB_TAG_D_SCHEMA, &body, &n)) {
         text = malloc((size_t)n + 1);
         if (text == NULL) {
@@ -167,23 +166,6 @@ static int self_check(void) {
     return 0;
 }
 
-int main(int argc, char **argv) {
-    if (argc == 1) {
-        return self_check();
-    }
-    if (argc == 2 && strcmp(argv[1], "--schema") == 0) {
-        size_t len = 0;
-        char *schema = schema_text(&len);
-        int r;
-        if (schema == NULL || len == 0) {
-            return 2;
-        }
-        r = fwrite(schema, 1, len, stdout) == len ? 0 : 2;
-        free(schema);
-        return r;
-    }
-    if (argc == 3 && strcmp(argv[1], "--validate") == 0) {
-        return validate_text(argv[2], strlen(argv[2]));
-    }
-    return 2;
+int main(void) {
+    return self_check();
 }

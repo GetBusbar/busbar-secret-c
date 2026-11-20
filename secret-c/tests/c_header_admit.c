@@ -34,26 +34,30 @@ static void the_stamp_states_the_headers_mechanism_and_secret_kind(void) {
     }
     s = p->stamp;
     CHECK(memcmp(s->magic, magic, sizeof magic) == 0, "stamp magic");
-    CHECK(s->format == 2, "stamp format %u", (unsigned)s->format);
+    CHECK(s->format == BB_STAMP_FORMAT, "stamp format %u", (unsigned)s->format);
     CHECK(s->size == sizeof(bb_stamp), "stamp size %u", (unsigned)s->size);
     CHECK(s->kind == BB_KIND_SECRET, "stamp kind %u", (unsigned)s->kind);
     CHECK(s->kind_abi == BB_SECRET_ABI, "stamp kind ABI %u", (unsigned)s->kind_abi);
-    CHECK(s->mechanism == BB_MECHANISM, "stamp mechanism %u", (unsigned)s->mechanism);
-    CHECK(s->layout == BB_SECRET_FP, "stamp layout fingerprint");
+    CHECK(s->core_abi == BB_CORE, "stamp core %u", (unsigned)s->core_abi);
+    CHECK(s->kind_minor == BB_SECRET_MINOR && s->core_minor == BB_CORE_MINOR,
+          "stamp second numbers %u %u", (unsigned)s->kind_minor, (unsigned)s->core_minor);
+    CHECK(s->layout == BB_SECRET_FP && s->core_layout == BB_CORE_FP, "stamp wire fingerprints");
+    CHECK(s->engine_min.major == 0 && s->engine_max.major == 0xFFFF, "the stamp names no engine range");
     CHECK(memcmp(s->crypto, "external", 8) == 0, "stamp crypto is external");
     CHECK(strcmp((const char *)s->name, "busbar-secret-c") == 0, "stamp name '%s'", (const char *)s->name);
-    CHECK(p->kind_vt != 0, "the kind vt is present");
+    CHECK(p->table != 0 && p->entries == BB_SECRET_ENTRIES && p->size == sizeof(bb_plugin),
+          "the header states its size and its one table entry");
     CHECK(p->former_names.len == sizeof "secret-c" - 1 &&
               memcmp(p->former_names.ptr, "secret-c", p->former_names.len) == 0,
           "former_names is secret-c");
 }
 
 static void describe_answers_the_methods_and_both_schemas(void) {
-    bb_raw_out o = t_out(64);
+    bb_raw_out o = t_out(BB_RAW_OUT_MIN);
     const uint8_t *body;
     uint32_t len;
     bb_mask_rec mask;
-    CHECK(busbar_plugin()->describe(t_host(), &o) == BB_OK, "describe is BB_OK");
+    CHECK(t_describe(busbar_plugin(), &o) == BB_OK, "describe is BB_OK");
     CHECK(t_records(&o) == 3, "describe answers three records: %zu", t_records(&o));
     CHECK(t_only(&o, BB_TAG_D_METHODS, &body, &len) && len == sizeof mask, "one D_METHODS");
     if (t_only(&o, BB_TAG_D_METHODS, &body, &len) && len == sizeof mask) {
@@ -70,15 +74,15 @@ static void describe_answers_the_methods_and_both_schemas(void) {
 
 static void an_instance_exchanges_host_owned_bytes(void) {
     const bb_plugin *p = busbar_plugin();
-    const bb_secret_vt *vt = (const bb_secret_vt *)p->kind_vt;
-    bb_raw_out o = t_out(64);
+    const bb_entry *vt = p->table;
+    bb_raw_out o = t_out(BB_RAW_OUT_MIN);
     const uint8_t *body;
     uint32_t len;
     bb_instance_rec rec;
     const void *inst;
     bb_bytes request;
 
-    CHECK(p->open(t_host(), t_bytes("{\"values\":{\"probe\":\"c-abi-bytes\"}}"), 0, &o) == BB_OK,
+    CHECK(t_open(p, t_bytes("{\"values\":{\"probe\":\"c-abi-bytes\"}}"), 0, &o) == BB_OK,
           "open is BB_OK");
     CHECK(t_records(&o) == 1 && t_only(&o, BB_TAG_INSTANCE, &body, &len) && len == sizeof rec,
           "open answers one INSTANCE");
@@ -90,9 +94,9 @@ static void an_instance_exchanges_host_owned_bytes(void) {
     inst = (const void *)(uintptr_t)rec.inst;
     t_free(&o);
 
-    o = t_out(64);
+    o = t_out(BB_RAW_OUT_MIN);
     request = t_config_request(t_bytes("{\"name\":\"probe\"}"));
-    CHECK(vt->resolve(inst, t_host(), request, &o) == BB_OK,
+    CHECK(t_resolve(vt, inst, request, &o) == BB_OK,
           "resolve is BB_OK");
     t_drop_request(request);
     CHECK(t_records(&o) == 1 && t_only(&o, BB_TAG_SECRET_VALUE, &body, &len) &&

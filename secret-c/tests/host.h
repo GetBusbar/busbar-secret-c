@@ -5,8 +5,8 @@
  * The C test host for busbar-secret-c's tests: a host written against busbar_plugin.h alone, as the
  * C-HEADER driver in busbar-plugin-abi is (no Rust, so no unsafe anywhere in these tests). It owns every
  * answer buffer; its grow moves the answer to a larger zeroed block and wipes the old one, as the host
- * does (I11), and can be told to refuse. It offers no crypto and answers `migrate_admit` FAULT: the
- * secret plugin calls neither. Each test file includes the plugin source and then this file, so the
+ * does (I11), and can be told to refuse. It offers no crypto and answers every kind service FAULT:
+ * the secret plugin calls neither. Each test file includes the plugin source and then this file, so the
  * plugin and its tests are one translation unit (c-check builds each C file in tests alone).
  */
 #ifndef SECRET_C_TEST_HOST_H
@@ -27,9 +27,9 @@ static int failures;
         }                                                                                          \
     } while (0)
 
-/* What the host saw: grows asked for, grows refused, logs, crypto and migrate_admit calls. */
+/* What the host saw: grows asked for, grows refused, logs, crypto and kind-service calls. */
 struct t_seen {
-    int refuse_grow;
+    size_t grow_cap; /* non-zero: the answer may not grow past this many bytes (the host's max_out) */
     int grows;
     int logs;
     int crypto_calls;
@@ -73,7 +73,7 @@ static inline bool t_grow(const void *ctx, bb_raw_out *o, size_t need) {
     uint8_t *b;
     (void)ctx;
     T_SEEN.grows++;
-    if (T_SEEN.refuse_grow || need > SIZE_MAX / 2 - o->len) {
+    if (need > SIZE_MAX / 2 - o->len || (T_SEEN.grow_cap && o->len + need > T_SEEN.grow_cap)) {
         return false;
     }
     cap = o->len + need > 2 * o->cap ? o->len + need : 2 * o->cap;
@@ -98,20 +98,55 @@ static inline bb_deployment_id t_deployment(const void *ctx) {
     memset(&d, 0, sizeof d);
     return d;
 }
-static inline bb_status t_migrate_admit(const void *ctx, uint64_t recoverable) {
+/* The one entry for a kind's own host services (core 3.0). A secret has none, so any id is a FAULT. */
+static inline bb_status t_service(const void *ctx, uint64_t id, const bb_call *call, bb_raw_out *out) {
     (void)ctx;
-    (void)recoverable;
+    (void)id;
+    (void)call;
+    (void)out;
     T_SEEN.admits++;
-    return BB_FAULT; /* a secret's open never calls it */
+    return BB_FAULT; /* a secret plugin never calls a kind service */
 }
 
 static inline const bb_host *t_host(void) {
-    static const bb_host host = { NULL,      t_clock,      t_clock, t_random,     t_crypto,
-                                  t_log,     t_log_level,  t_grow,  t_deployment, t_migrate_admit };
+    /* The host table states its own size and its number of entries (core 3.0); entries are only appended. */
+    static const bb_host host = { (uint32_t)sizeof(bb_host), 9,       NULL,         t_clock,
+                                  t_clock,                   t_random, t_crypto,     t_log,
+                                  t_log_level,               t_grow,   t_deployment, t_service };
     return &host;
 }
 
-/* A fresh answer buffer of cap zeroed bytes, as the host hands every entry. */
+/* The calls a host makes, through the one call shape (core 3.0): a call record on the stack, numbers in head,
+ * byte arguments as blobs, a plain call (session 0), the host's one clock reading in mono_ns. */
+static inline bb_call t_call(const void *head, size_t head_len, const bb_bytes *blobs, size_t n) {
+    bb_call call;
+    memset(&call, 0, sizeof call);
+    call.mono_ns = t_clock(NULL);
+    call.head.ptr = head;
+    call.head.len = head_len;
+    call.blobs.ptr = blobs;
+    call.blobs.len = n;
+    return call;
+}
+/* resolve: no numbers; blobs[0] = the request. */
+static inline bb_status t_resolve(const bb_entry *table, const void *inst, bb_bytes request,
+                                  bb_raw_out *out) {
+    bb_call call = t_call(NULL, 0, &request, 1);
+    return table[0](inst, t_host(), &call, out);
+}
+/* describe: nothing in the call, no instance. */
+static inline bb_status t_describe(const bb_plugin *p, bb_raw_out *out) {
+    bb_call call = t_call(NULL, 0, NULL, 0);
+    return p->describe(NULL, t_host(), &call, out);
+}
+/* open: head = flags; blobs[0] = the settings; no instance. */
+static inline bb_status t_open(const bb_plugin *p, bb_bytes config, uint32_t flags, bb_raw_out *out) {
+    bb_call call = t_call(&flags, sizeof flags, &config, 1);
+    return p->open(NULL, t_host(), &call, out);
+}
+
+/* A fresh answer buffer of cap zeroed bytes, as the host hands every entry. The least a host hands is
+ * BB_RAW_OUT_MIN (busbar_plugin.h): tests that mean "the host's first buffer" pass that, never a number. */
 static inline bb_raw_out t_out(size_t cap) {
     bb_raw_out o;
     o.ptr = calloc(cap ? cap : 1, 1);
@@ -226,13 +261,16 @@ static inline size_t t_records(const bb_raw_out *o) {
     return k;
 }
 
-/* The one record of tag in an answer: 1 when there is exactly one, with its body. */
+/* The one record of tag in an answer: 1 when there is exactly one, with its body (NULL and 0 when
+ * there is none, so an optimising compiler sees them set on every path). */
 static inline int t_only(const bb_raw_out *o, uint16_t tag, const uint8_t **body, uint32_t *len) {
     size_t k;
     int found = 0;
     uint16_t t;
     const uint8_t *b;
     uint32_t n;
+    *body = 0;
+    *len = 0;
     for (k = 0; t_record(o, k, &t, &b, &n); k++) {
         if (t == tag) {
             found++;

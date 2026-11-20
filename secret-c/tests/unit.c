@@ -40,14 +40,14 @@ enum { KIND_NONE, KIND_INVALID, KIND_NOT_FOUND, KIND_INTERNAL, KIND_CONFIG };
 #define NAMES_ONLY_TEXT "c secret reference names only settings.name (fail-closed)"
 
 static const bb_plugin *plugin(void) { return busbar_plugin(); }
-static const bb_secret_vt *vt(void) { return (const bb_secret_vt *)plugin()->kind_vt; }
+static const bb_entry *vt(void) { return plugin()->table; }
 
 /* open over exactly these bytes; 1 when BB_OK. A refusal must be exactly one FAIL, REFUSED CONFIG,
  * whose detail lands in why. DRY_RUN answers no records; a real open exactly one INSTANCE. */
 static int open_bytes(bb_bytes config, uint32_t flags, const void **inst, char *why, size_t cap) {
-    bb_raw_out o = t_out(64);
+    bb_raw_out o = t_out(BB_RAW_OUT_MIN);
     uint32_t status = 0, code = 0;
-    bb_status s = plugin()->open(t_host(), config, flags, &o);
+    bb_status s = t_open(plugin(), config, flags, &o);
     int ok = 0;
     why[0] = 0;
     if (inst) {
@@ -110,9 +110,9 @@ static void close_instance(const void *inst) {
  * on a refusal or failure exactly one FAIL, whose code becomes kind. */
 static int resolve_request(const void *inst, bb_bytes request, uint8_t *buf, size_t buf_cap,
                            size_t *got, uint32_t *kind, char *why, size_t cap) {
-    bb_raw_out o = t_out(64);
+    bb_raw_out o = t_out(BB_RAW_OUT_MIN);
     uint32_t status = 0, code = 0;
-    bb_status s = vt()->resolve(inst, t_host(), request, &o);
+    bb_status s = t_resolve(vt(), inst, request, &o);
     int r = T_BAD_ANSWER;
     why[0] = 0;
     *kind = KIND_NONE;
@@ -166,9 +166,16 @@ static void serves_bytes(const void *inst, const char *reference, const uint8_t 
     memset(buf, 0, sizeof buf);
 }
 
+/* The instance's kept settings (the plugin source is this translation unit, so its struct is in reach). */
+static uint8_t *kept(const void *inst, size_t *len) {
+    struct instance *s = (struct instance *)(uintptr_t)inst;
+    *len = s->settings_len;
+    return s->settings;
+}
+
 static int held_copies(const void *inst, const char *needle) {
     size_t len;
-    const uint8_t *mem = busbar_secret_c_instance(inst, &len);
+    const uint8_t *mem = kept(inst, &len);
     size_t n = strlen(needle), k;
     int copies = 0;
     for (k = 0; k + n <= len; k++) {
@@ -202,11 +209,19 @@ static void a_resolve_leaves_no_copy_behind(void) {
     CHECK(held_copies(inst, CANARY) == 1, "resolve left a copy in the plugin: %d copies",
           held_copies(inst, CANARY));
     close_instance(inst);
-    CHECK(busbar_secret_c_last_close_wiped() == 1, "close wiped the settings before freeing them");
+    CHECK(last_close_wiped == 1, "close wiped the settings before freeing them");
 }
 
+/* The value the grow cases serve: 1000 bytes, under MATERIAL_CAP. Its VALUE record is its head and the value
+ * padded to 8. It outgrows the host's first buffer exactly when that record is larger than BB_RAW_OUT_MIN. */
+#define GROW_VALUE_LEN 1000u
+#define GROW_VALUE_RECORD (sizeof(bb_rec_head) + ((GROW_VALUE_LEN + 7u) & ~7u))
+#define GROW_VALUE_OUTGROWS (GROW_VALUE_RECORD > (size_t)BB_RAW_OUT_MIN)
+
 /* A value larger than the host's first buffer grows the answer through bb_host.grow and is written
- * whole; when the host refuses to grow, the answer is FAILED INTERNAL with the partial answer zeroed. */
+ * whole; when the host refuses to grow, the answer is FAILED INTERNAL with the partial answer zeroed. A value
+ * that fits the first buffer is served without asking. Which of the two a 1000-byte value is follows
+ * BB_RAW_OUT_MIN, so this case holds whatever the contract names as the first buffer. */
 static void a_value_over_the_first_buffer_grows_the_answer(void) {
     static char settings[1200];
     bb_raw_out o;
@@ -218,35 +233,103 @@ static void a_value_over_the_first_buffer_grows_the_answer(void) {
     const void *inst;
     bb_bytes request;
     size_t n = (size_t)snprintf(settings, sizeof settings, "{\"values\": {\"db\": \"");
-    memset(settings + n, 'g', 1000);
-    snprintf(settings + n + 1000, sizeof settings - n - 1000, "\"}}");
+    memset(settings + n, 'g', GROW_VALUE_LEN);
+    snprintf(settings + n + GROW_VALUE_LEN, sizeof settings - n - GROW_VALUE_LEN, "\"}}");
     inst = open_instance(settings);
     CHECK(inst != 0, "opens");
     if (inst == 0) {
         return;
     }
-    o = t_out(16);
+    /* The host's first buffer is BB_RAW_OUT_MIN bytes, never less (busbar_plugin.h): the old fixture handed 16,
+     * which no host does and which bb_fail, written to fit the first buffer, cannot answer in. Whether this
+     * 1000-byte value outgrows the first buffer is decided by the contract's constant, not by this file. */
+    o = t_out(BB_RAW_OUT_MIN);
     T_SEEN.grows = 0;
     request = t_config_request(t_bytes("{\"name\": \"db\"}"));
-    s = vt()->resolve(inst, t_host(), request, &o);
+    s = t_resolve(vt(), inst, request, &o);
     t_drop_request(request);
-    CHECK(s == BB_OK && T_SEEN.grows >= 1 && t_only(&o, BB_TAG_SECRET_VALUE, &body, &len) &&
-              len == 1000 && body[0] == 'g' && body[999] == 'g',
-          "a 1000-byte value grows a 16-byte answer and is written whole: status %u grows %d",
-          (unsigned)s, T_SEEN.grows);
+    CHECK(s == BB_OK && t_only(&o, BB_TAG_SECRET_VALUE, &body, &len) && len == GROW_VALUE_LEN &&
+              body[0] == 'g' && body[GROW_VALUE_LEN - 1] == 'g',
+          "a %u-byte value is written whole into a first buffer of %u: status %u",
+          (unsigned)GROW_VALUE_LEN, (unsigned)BB_RAW_OUT_MIN, (unsigned)s);
+    CHECK(GROW_VALUE_OUTGROWS ? T_SEEN.grows >= 1 : T_SEEN.grows == 0,
+          "grow is asked exactly when the record outgrows the first buffer: grows %d", T_SEEN.grows);
     CHECK(t_records(&o) == 1, "the VALUE record is padded with zeros to 8");
     t_free(&o);
 
-    o = t_out(16);
-    T_SEEN.refuse_grow = 1;
+    o = t_out(BB_RAW_OUT_MIN);
+    T_SEEN.grows = 0;
+    T_SEEN.grow_cap = 512;
     request = t_config_request(t_bytes("{\"name\": \"db\"}"));
-    s = vt()->resolve(inst, t_host(), request, &o);
+    s = t_resolve(vt(), inst, request, &o);
     t_drop_request(request);
-    T_SEEN.refuse_grow = 0;
-    CHECK(s == BB_FAILED && t_fail(&o, &status, &code, why, sizeof why) && code == BB_F_INTERNAL &&
-              strcmp(why, "resolve: the value does not fit the answer") == 0,
-          "a value the host will not grow for is FAILED INTERNAL: status %u '%s'", (unsigned)s, why);
-    CHECK(t_zero_from(&o, o.len), "nothing of the value is left past the FAIL record");
+    T_SEEN.grow_cap = 0;
+    if (GROW_VALUE_OUTGROWS) {
+        CHECK(s == BB_FAILED && t_fail(&o, &status, &code, why, sizeof why) &&
+                  code == BB_F_INTERNAL &&
+                  strcmp(why, "resolve: the value does not fit the answer") == 0,
+              "a value the host will not grow for is FAILED INTERNAL: status %u '%s'", (unsigned)s,
+              why);
+        CHECK(t_zero_from(&o, o.len), "nothing of the value is left past the FAIL record");
+    } else {
+        /* The largest value this plugin can hold fits the first buffer, so a host that refuses every grow
+         * is never asked and the value is served. */
+        CHECK(s == BB_OK && T_SEEN.grows == 0 && t_only(&o, BB_TAG_SECRET_VALUE, &body, &len) &&
+                  len == GROW_VALUE_LEN,
+              "a value that fits the first buffer never asks a refusing host to grow: status %u grows %d",
+              (unsigned)s, T_SEEN.grows);
+        (void)status;
+        (void)code;
+        (void)why;
+    }
+    t_free(&o);
+    close_instance(inst);
+}
+
+/* The one call shape (core 3.0): a call that does not carry what the method reads is a host defect and is
+ * answered FAULT with nothing written; fields a later host appends past what this plugin reads are ignored. */
+static void a_call_is_read_by_prefix_and_a_short_one_is_a_fault(void) {
+    bb_raw_out o = t_out(BB_RAW_OUT_MIN);
+    const void *inst = open_instance("{\"values\": {\"db\": \"x\"}}");
+    bb_bytes two[2];
+    bb_call call;
+    uint32_t wide[4] = { 0, 7, 7, 7 }; /* flags 0, then numbers a later version might append */
+    const uint8_t *body;
+    uint32_t len;
+    CHECK(inst != 0, "opens");
+    if (inst == 0) {
+        t_free(&o);
+        return;
+    }
+    /* resolve with no blob at all, and with a null call. */
+    call = t_call(NULL, 0, NULL, 0);
+    CHECK(vt()[0](inst, t_host(), &call, &o) == BB_FAULT && o.len == 0,
+          "resolve without its blob is FAULT and writes nothing");
+    CHECK(vt()[0](inst, t_host(), NULL, &o) == BB_FAULT && o.len == 0,
+          "resolve without a call is FAULT and writes nothing");
+    /* resolve with a second blob and a head it does not read: served as if they were absent. */
+    two[0] = t_config_request(t_bytes("{\"name\": \"db\"}"));
+    two[1] = t_bytes("appended by a later second number");
+    call = t_call(wide, sizeof wide, two, 2);
+    CHECK(vt()[0](inst, t_host(), &call, &o) == BB_OK &&
+              t_only(&o, BB_TAG_SECRET_VALUE, &body, &len) && len == 1 && body[0] == 'x',
+          "resolve ignores a blob and a head appended after what it reads");
+    t_drop_request(two[0]);
+    t_free(&o);
+    /* open with a head too short for its flags, and with no settings blob. */
+    o = t_out(BB_RAW_OUT_MIN);
+    two[0] = t_bytes("{\"values\": {\"db\": \"x\"}}");
+    call = t_call(wide, 3, two, 1);
+    CHECK(plugin()->open(NULL, t_host(), &call, &o) == BB_FAULT && o.len == 0,
+          "open with a head shorter than its flags is FAULT");
+    call = t_call(wide, sizeof(uint32_t), NULL, 0);
+    CHECK(plugin()->open(NULL, t_host(), &call, &o) == BB_FAULT && o.len == 0,
+          "open without its settings blob is FAULT");
+    /* open with a longer head (DRY_RUN in the first number) reads only its flags. */
+    wide[0] = BB_OPEN_DRY_RUN;
+    call = t_call(wide, sizeof wide, two, 1);
+    CHECK(plugin()->open(NULL, t_host(), &call, &o) == BB_OK && o.len == 0,
+          "open reads its flags by prefix: a dry run answers no records");
     t_free(&o);
     close_instance(inst);
 }
@@ -454,7 +537,7 @@ static void resolve_refuses_empty_material_in_the_shared_words(void) {
     if (inst == 0) {
         return;
     }
-    mem = busbar_secret_c_instance(inst, &len);
+    mem = kept(inst, &len);
     for (k = 0; k + strlen(from) <= len; k++) {
         if (memcmp(mem + k, from, strlen(from)) == 0) {
             memcpy(mem + k, to, strlen(to));
@@ -529,7 +612,7 @@ static void settings_at_the_existing_cap_and_diagnostic_boundaries(void) {
     CHECK(inst != 0, "8192-byte settings open");
     if (inst != 0) {
         size_t len;
-        busbar_secret_c_instance(inst, &len);
+        kept(inst, &len);
         CHECK(len == 8192, "8192 bytes are kept whole: %zu", len);
         serves_bytes(inst, "{\"name\":\"db\"}", (const uint8_t *)"x", 1);
         close_instance(inst);
@@ -641,10 +724,10 @@ static void refused_candidates_are_not_echoed_or_kept(void) {
           "the leak search must allow an unrelated static refusal");
     for (k = 0; k < sizeof cases / sizeof cases[0]; k++) {
         for (flags = 0; flags <= BB_OPEN_DRY_RUN; flags++) {
-            bb_raw_out o = t_out(256);
+            bb_raw_out o = t_out(BB_RAW_OUT_MIN);
             uint32_t status = 0, code = 0;
             char why[256];
-            bb_status s = plugin()->open(t_host(), t_bytes(cases[k].settings), flags, &o);
+            bb_status s = t_open(plugin(), t_bytes(cases[k].settings), flags, &o);
             CHECK(s == BB_REFUSED && t_fail(&o, &status, &code, why, sizeof why) &&
                       code == BB_R_CONFIG && strcmp(why, cases[k].why) == 0,
                   "a credential-bearing open (flags %u) is refused with its static reason: '%s'",
@@ -728,15 +811,15 @@ static void nesting_is_capped(void) {
 
 static void the_decoding_scratch_is_wiped(void) {
     char why[256];
-    busbar_secret_c_reset_scratch_check();
+    decoding_scratch_cleared = 1;
     CHECK(validate("{\"values\":{\"api\":\"k\\ud83d\\udca9y\"}}", why, sizeof why),
           "the surrogate pair validates: %s", why);
-    CHECK(busbar_secret_c_scratch_is_cleared(),
+    CHECK(decoding_scratch_cleared,
           "successful decoding clears its live code point, surrogate, hex and encoded scratch");
-    busbar_secret_c_reset_scratch_check();
+    decoding_scratch_cleared = 1;
     CHECK(!validate("{\"values\":{\"api\":\"k\\ud83dX\"}}", why, sizeof why),
           "an incomplete surrogate is refused");
-    CHECK(busbar_secret_c_scratch_is_cleared(),
+    CHECK(decoding_scratch_cleared,
           "failed decoding clears its live code point, surrogate, hex and encoded scratch");
 }
 
@@ -1017,8 +1100,7 @@ static void the_plain_byte_table_is_printable_ascii_but_quote_and_backslash(void
     unsigned b;
     for (b = 0; b < 256; b++) {
         int want = b >= 0x20 && b < 0x80 && b != '"' && b != '\\';
-        CHECK(busbar_secret_c_plain_byte(b) == want, "byte 0x%02x: plain %d, want %d", b,
-              busbar_secret_c_plain_byte(b), want);
+        CHECK(PLAIN[b] == want, "byte 0x%02x: plain %d, want %d", b, PLAIN[b], want);
     }
 }
 
@@ -1037,11 +1119,11 @@ static void the_instance_keeps_exactly_its_settings(void) {
     if (inst == 0) {
         return;
     }
-    mem = busbar_secret_c_instance(inst, &len);
+    mem = kept(inst, &len);
     CHECK(len == strlen(long_settings) && memcmp(mem, long_settings, len) == 0,
           "the instance holds its settings byte for byte");
     close_instance(inst);
-    CHECK(busbar_secret_c_last_close_wiped() == 1, "close: every kept byte is zero before the free");
+    CHECK(last_close_wiped == 1, "close: every kept byte is zero before the free");
 }
 
 static char many_names[8300];
@@ -1129,6 +1211,7 @@ static void reference_refusals_keep_their_order(void) {
 int main(void) {
     a_resolve_leaves_no_copy_behind();
     a_value_over_the_first_buffer_grows_the_answer();
+    a_call_is_read_by_prefix_and_a_short_one_is_a_fault();
     settings_are_judged_whole();
     references_name_only_a_non_empty_name();
     instances_are_independent();
