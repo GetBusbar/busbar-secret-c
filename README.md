@@ -66,20 +66,19 @@ The stamp version is a literal (`"1.6.0"`, there is no Cargo here): bump it by h
 
 Each file under `secret-c/tests/` is one translation unit with the plugin source, driven by the C
 test host (`tests/host.h`, written against the public header alone): `c_header_admit.c` (stamp,
-describe, one instance), `unit.c` (settings and reference grammar, decoding, caps and custody) and
-`settings_schema.c` (the D_SCHEMA against the plugin's own parser). CI's c-check builds and runs
-each one. To run the unit tests locally under ThreadSanitizer:
+describe, one instance), `unit.c` (settings and reference grammar, decoding, caps and custody),
+`settings_schema.c` (the D_SCHEMA against the plugin's own parser) and `guard.c` (every input
+placed flush against an unreadable page, so a read one byte outside it faults in a plain build).
+CI's c-check builds and runs each one, with the build flags above and no sanitizer. The
+sanitizers are run by hand, each test file in turn:
 
 ```bash
-cc -std=c11 -Wall -Wextra -Werror -pedantic -fsanitize=thread -g \
-  -I <busbar>/crates/busbar-plugin-abi/include -I secret-c -o /tmp/secret-c-unit \
-  secret-c/tests/unit.c && /tmp/secret-c-unit
+cc -std=c11 -Wall -Wextra -Werror -pedantic -g -O1 -fsanitize=address,undefined \
+  -fno-sanitize-recover=all -I <busbar>/crates/busbar-plugin-abi/include -I secret-c \
+  -o /tmp/secret-c-unit secret-c/tests/unit.c && /tmp/secret-c-unit
 ```
 
-The case that reads the dead stack for decoding scratch needs a build without
-`-fsanitize=thread` (the sanitizer's own spills would fail it): run the same command once more
-with `-fsanitize=address` in its place, which also catches a parser read past the end of
-settings handed over at their exact length.
+and once more with `-fsanitize=thread` in place of `-fsanitize=address,undefined`.
 
 ## License
 

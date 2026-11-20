@@ -3,7 +3,7 @@
  * Copyright (C) 2026 Busbar Inc and contributors
  *
  * busbar-secret-c: a secret plugin written in C from busbar_plugin.h alone (ABI-MIN3-INTERFACE §7.8,
- * mechanism 2, secret kind abi 2). Its answers are the normative C answers of §7.8:
+ * core contract 3, secret kind 3). Its answers are the normative C answers of §7.8:
  *   describe  D_METHODS(M_RESOLVE), one D_SCHEMA (the settings schema), one D_REF_SCHEMA (the reference
  *             schema); no D_SUGAR, no D_ERRORS.
  *   open      DRY_RUN: judge the settings, BB_OK with no records. Else keep a copy of the settings and
@@ -83,18 +83,20 @@ _Static_assert(sizeof STAMP_TARGET - 1 <= 32, "the stamp target fits its 32 byte
 /* Magic and crypto fill their fields exactly, with no NUL, so they are spelled byte by byte. */
 static const bb_stamp STAMP = {
     .magic = { 'B', 'U', 'S', 'B', 'A', 'R', 0, 'P', 'L', 'U', 'G', 'S', 'T', 'A', 'M', 'P' },
-    .format = 2,
+    /* Stamp format 3: the kind's and the core's first and second numbers, one wire fingerprint each, and
+     * any engine (the range is a statement about a known bad engine; this plugin makes none). */
+    .format = BB_STAMP_FORMAT,
     .size = (uint32_t)sizeof(bb_stamp),
     .kind = BB_KIND_SECRET,
     .kind_abi = BB_SECRET_ABI,
-    .mechanism = BB_MECHANISM,
+    .core_abi = BB_CORE,
     .flags = STAMP_FLAGS,
     .layout = BB_SECRET_FP,
-    .mechanism_layout = BB_CORE_FP,
-    .semantic = BB_SECRET_FP,
-    .mechanism_semantic = BB_CORE_FP,
-    .engine_min = { 1, 6, 0, 0 },
-    .engine_max = { 1, 6, 0xFFFF, 0 },
+    .core_layout = BB_CORE_FP,
+    .kind_minor = BB_SECRET_MINOR,
+    .core_minor = BB_CORE_MINOR,
+    .engine_min = { 0, 0, 0, 0 },
+    .engine_max = { 0xFFFF, 0xFFFF, 0xFFFF, 0 },
     .name = STAMP_NAME,
     .version = STAMP_VERSION,
     .target = STAMP_TARGET,
@@ -268,24 +270,19 @@ static const uint8_t PLAIN[256] = {
 
 /* A run of plain bytes needs no decoding: it is counted, or copied into out, straight from the
  * input. No byte is held in a local, so none is left on the stack; the volatile scratch below is
- * kept for the bytes that do need decoding. As a byte-at-a-time copy would, it fills out to cap
- * and answers 0 when the run does not fit. */
+ * kept for the bytes that do need decoding. A run that does not fit answers 0 and copies nothing. */
 static int plain_run(struct cursor *c, uint8_t *out, size_t cap, size_t *n) {
     const uint8_t *p = c->p, *end = c->end;
-    size_t run, room;
+    size_t run;
     while (p < end && PLAIN[*p]) {
         p++;
     }
     run = (size_t)(p - c->p);
     if (out != 0) {
-        room = cap > *n ? cap - *n : 0;
-        if (run > room) {
-            __builtin_memcpy(out + *n, c->p, room);
-            c->p += room;
-            *n += room;
+        if (run > (cap > *n ? cap - *n : 0)) {
             return 0;
         }
-        __builtin_memcpy(out + *n, c->p, run);
+        memcpy(out + *n, c->p, run);
     }
     c->p = p;
     *n += run;
@@ -433,14 +430,8 @@ static int string(struct cursor *c, uint8_t *out, size_t cap, size_t *len) {
 #define literal(c, word) literal_n(c, word, TEXT_LEN(word))
 
 static int literal_n(struct cursor *c, const char *word, size_t n) {
-    size_t k;
-    if ((size_t)(c->end - c->p) < n) {
+    if ((size_t)(c->end - c->p) < n || memcmp(c->p, word, n) != 0) {
         return 0;
-    }
-    for (k = 0; k < n; k++) {
-        if (c->p[k] != (uint8_t)word[k]) {
-            return 0;
-        }
     }
     c->p += n;
     return 1;
@@ -569,6 +560,25 @@ static int one_object(const uint8_t *ptr, size_t len) {
     return c.p == c.end;
 }
 
+/* Steps over one value of text one_object() accepted. A string is stepped over by its closing quote
+ * (the first one an even run of backslashes precedes), so nothing of it is decoded or held. */
+static int skip(struct cursor *c) {
+    const uint8_t *p, *quote, *b;
+    ws(c);
+    if (c->p >= c->end || *c->p != '"') {
+        return value(c, 1);
+    }
+    for (p = c->p + 1; (quote = memchr(p, '"', (size_t)(c->end - p))) != 0; p = quote + 1) {
+        for (b = quote; b > p && b[-1] == '\\'; b--) {
+        }
+        if (((quote - b) & 1) == 0) {
+            c->p = quote + 1;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /* A key with an escape or a non-ASCII byte is decoded into a buffer and compared; kept out of
  * key_is() so the plain-key path does not reserve the buffer's 1 KiB of stack. */
 __attribute__((noinline)) static int key_is_decoded(struct cursor *c, const uint8_t *want,
@@ -577,22 +587,10 @@ __attribute__((noinline)) static int key_is_decoded(struct cursor *c, const uint
     size_t n;
     struct cursor probe = *c;
     if (!string(&probe, key, sizeof key, &n)) {
-
-        if (!string(c, 0, 0, &n)) {
-            return -1;
-        }
-        return 0;
+        return string(c, 0, 0, &n) ? 0 : -1;
     }
     *c = probe;
-    if (n != want_len) {
-        return 0;
-    }
-    while (n--) {
-        if (key[n] != want[n]) {
-            return 0;
-        }
-    }
-    return 1;
+    return n == want_len && memcmp(key, want, n) == 0;
 }
 
 static int key_is(struct cursor *c, const uint8_t *want, size_t want_len) {
@@ -610,15 +608,7 @@ static int key_is(struct cursor *c, const uint8_t *want, size_t want_len) {
         return key_is_decoded(c, want, want_len);
     }
     c->p = probe.p + 1;
-    if (n != want_len) {
-        return 0;
-    }
-    while (n--) {
-        if (from[n] != want[n]) {
-            return 0;
-        }
-    }
-    return 1;
+    return n == want_len && memcmp(from, want, n) == 0;
 }
 
 /* The walkers below (member, named_before, values_refusal, settings_refusal, reference_name) run
@@ -642,7 +632,7 @@ static int member(struct cursor *c, const uint8_t *want, size_t want_len) {
         if (is) {
             return 1;
         }
-        if (!value(c, 1)) {
+        if (!skip(c)) {
             return 0;
         }
         ws(c);
@@ -696,7 +686,7 @@ static int named_before(const uint8_t *from, const uint8_t *upto, const uint8_t 
         }
         ws(&c);
         c.p++;
-        if (!value(&c, 1)) {
+        if (!skip(&c)) {
             return 0;
         }
         ws(&c);
@@ -863,7 +853,7 @@ static enum reference_shape reference_name(const uint8_t *ptr, size_t len, struc
         } else if (count++ == 0) {
             *at = c;
         }
-        if (!value(&c, 1)) {
+        if (!skip(&c)) {
             return count != 0 ? REF_OTHER_KEY : REF_NO_NAME;
         }
         ws(&c);
@@ -906,7 +896,10 @@ static uint8_t *reserve_record(const bb_host *h, bb_raw_out *o, uint16_t tag, si
     return at + sizeof head;
 }
 
-static bb_status sc_describe(const bb_host *h, bb_raw_out *out) {
+/* describe: an entry of the one call shape, called with no instance; it reads nothing of the call. */
+static bb_status sc_describe(const void *inst, const bb_host *h, const bb_call *call, bb_raw_out *out) {
+    (void)inst;
+    (void)call;
     bb_mask_rec methods = { BB_SECRET_REQUIRED };
     if (!bb_put(h, out, BB_TAG_D_METHODS, &methods, (uint32_t)sizeof methods) ||
         !bb_put(h, out, BB_TAG_D_SCHEMA, SETTINGS_SCHEMA, (uint32_t)(sizeof SETTINGS_SCHEMA - 1)) ||
@@ -939,10 +932,20 @@ static void wipe_and_free(struct instance *s) {
     free(s);
 }
 
-static bb_status sc_open(const bb_host *h, bb_bytes config, uint32_t flags, bb_raw_out *out) {
+/* open: an entry of the one call shape, called with no instance. head: flags u32; blobs[0] = the bound
+ * settings. A call without either is a host defect: FAULT, nothing written. */
+static bb_status sc_open(const void *inst, const bb_host *h, const bb_call *call, bb_raw_out *out) {
     struct instance *s;
     bb_instance_rec rec;
-    const char *why = settings_refusal(config.ptr, config.len);
+    bb_bytes config;
+    uint32_t flags;
+    const char *why;
+    (void)inst;
+    if (call == 0 || call->blobs.len < 1 || !bb_call_u32(call, 0, &flags)) {
+        return BB_FAULT;
+    }
+    config = bb_call_blob(call, 0);
+    why = settings_refusal(config.ptr, config.len);
     if (why != 0) {
         return bb_fail(h, out, BB_REFUSED, BB_R_CONFIG, why);
     }
@@ -996,17 +999,23 @@ static int reference_settings(bb_bytes request, bb_bytes *settings) {
     return 1;
 }
 
-static bb_status sc_resolve(const void *inst, const bb_host *h, bb_bytes request, bb_raw_out *out) {
+/* The one call shape (core 3.0): resolve takes no numbers and no texts; its one byte argument, the reference's
+ * settings, is blobs[0]. A call that carries no blob is a host defect: FAULT, nothing written. Fields the
+ * host appends later (more of head, more texts or blobs) are not read. */
+static bb_status sc_resolve(const void *inst, const bb_host *h, const bb_call *call, bb_raw_out *out) {
     const struct instance *s = inst;
+    bb_bytes request;
     uint8_t name[MATERIAL_CAP];
     uint8_t *body;
     size_t name_len = 0, len = 0, got = 0;
+    int escaped;
     enum reference_shape shape;
     struct cursor c, probe;
     bb_bytes reference;
-    if (s == 0) {
+    if (s == 0 || call == 0 || call->blobs.len < 1) {
         return BB_FAULT;
     }
+    request = bb_call_blob(call, 0);
     if (!reference_settings(request, &reference)) {
         return invalid(h, out, "secret settings are not a JSON object");
     }
@@ -1014,13 +1023,11 @@ static bb_status sc_resolve(const void *inst, const bb_host *h, bb_bytes request
         return invalid(h, out, MISSING_NAME);
     }
     if (!one_object(reference.ptr, reference.len)) {
-        if (reference.ptr != 0) {
-            c.p = reference.ptr;
-            c.end = reference.ptr + reference.len;
-            ws(&c);
-            if (c.p < c.end && *c.p == '{') {
-                return invalid(h, out, BAD_REFERENCE_OBJECT);
-            }
+        c.p = reference.ptr;
+        c.end = reference.ptr + reference.len;
+        ws(&c);
+        if (c.p < c.end && *c.p == '{') {
+            return invalid(h, out, BAD_REFERENCE_OBJECT);
         }
         return invalid(h, out, "secret settings are not a JSON object");
     }
@@ -1058,7 +1065,15 @@ static bb_status sc_resolve(const void *inst, const bb_host *h, bb_bytes request
         return not_found(h, out, NO_SUCH_NAME);
     }
     probe = c;
-    if (!string(&probe, 0, 0, &len)) {
+    if (c.p >= c.end || *c.p != '"' || !skip(&probe)) {
+        return internal(h, out, "resolve: the kept settings hold a malformed value");
+    }
+    /* A material written with no backslash is its own decoding (open judged it well-formed): it is
+     * measured by its quotes and copied. One with an escape is counted, then decoded, by string(). */
+    len = (size_t)(probe.p - c.p) - 2;
+    escaped = memchr(c.p + 1, '\\', len) != 0;
+    probe = c;
+    if (escaped && !string(&probe, 0, 0, &len)) {
         return internal(h, out, "resolve: the kept settings hold a malformed value");
     }
     if (len == 0) {
@@ -1068,9 +1083,7 @@ static bb_status sc_resolve(const void *inst, const bb_host *h, bb_bytes request
     if (body == 0) {
         return internal(h, out, "resolve: the value does not fit the answer");
     }
-    if ((size_t)(probe.p - c.p) == len + 2) {
-        /* Every escape decodes shorter than it is written, so a material as long as its quoted text
-         * between the quotes has none: it is its own decoding, which the probe validated. */
+    if (!escaped) {
         memcpy(body, c.p + 1, len);
     } else if (!string(&c, body, len, &got) || got != len) {
         /* bb_fail zeroes the record written so far, with the rest of the answer. */
@@ -1079,12 +1092,11 @@ static bb_status sc_resolve(const void *inst, const bb_host *h, bb_bytes request
     return BB_OK;
 }
 
-static bb_status sc_resume(const void *inst, const bb_host *h, bb_token tok, bb_bytes results,
-                           bb_raw_out *out) {
+/* resume: an entry of the one call shape (call->session = the chain token, blobs[0] = the results). */
+static bb_status sc_resume(const void *inst, const bb_host *h, const bb_call *call, bb_raw_out *out) {
     (void)inst;
     (void)h;
-    (void)tok;
-    (void)results;
+    (void)call;
     (void)out;
     return BB_FAULT; /* it never answers NEED */
 }
@@ -1103,44 +1115,14 @@ static bb_status sc_close(const void *inst) {
     return BB_OK;
 }
 
-static const bb_secret_vt VT = { sc_resolve };
+/* The secret table: an array of entries in the kind's method order; its one entry is resolve. */
+static const bb_entry TABLE[BB_SECRET_ENTRIES] = { sc_resolve };
 
 static const bb_plugin PLUGIN = {
-    &STAMP,   &VT,       sc_describe, sc_open, sc_resume, sc_cancel, sc_close,
+    (uint32_t)sizeof(bb_plugin), BB_SECRET_ENTRIES, &STAMP, TABLE,
+    sc_describe, sc_open, sc_resume, sc_cancel, sc_close,
     { (const uint8_t *)"secret-c", sizeof "secret-c" - 1 },
 };
-
-#ifdef BUSBAR_SECRET_C_UNIT
-
-void busbar_secret_c_reset_scratch_check(void);
-int busbar_secret_c_scratch_is_cleared(void);
-int busbar_secret_c_plain_byte(unsigned b);
-uint8_t *busbar_secret_c_instance(const void *inst, size_t *len);
-int busbar_secret_c_last_close_wiped(void);
-
-void busbar_secret_c_reset_scratch_check(void) {
-    decoding_scratch_cleared = 1;
-}
-
-int busbar_secret_c_scratch_is_cleared(void) {
-    return decoding_scratch_cleared;
-}
-
-int busbar_secret_c_plain_byte(unsigned b) {
-    return PLAIN[b & 0xFF];
-}
-
-uint8_t *busbar_secret_c_instance(const void *inst, size_t *len) {
-    struct instance *s = (struct instance *)(uintptr_t)inst;
-    *len = s->settings_len;
-    return s->settings;
-}
-
-/* 1 when the last close left the instance's settings all zero before freeing it, -1 before any close. */
-int busbar_secret_c_last_close_wiped(void) {
-    return last_close_wiped;
-}
-#endif
 
 /* The one exported symbol (§7.1). */
 PLUGIN_EXPORT const bb_plugin *busbar_plugin(void);
