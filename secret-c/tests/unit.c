@@ -411,6 +411,40 @@ static void instances_are_independent(void) {
 
 static char cap_value[1100];
 
+/* string() copies into a fixed buffer: a value one byte over it is refused, never answered as a
+ * shortened success, and the partial destination bytes are wiped. */
+static void a_truncated_copy_is_refused_and_wiped(void) {
+    static uint8_t json[MATERIAL_CAP + 16];
+    uint8_t buf[MATERIAL_CAP];
+    size_t len = 0, k;
+    int escaped;
+    for (escaped = 0; escaped < 2; escaped++) {
+        struct cursor c;
+        size_t n = 0;
+        int ok;
+        json[n++] = '"';
+        for (k = 0; k < (size_t)(escaped ? MATERIAL_CAP - 1 : MATERIAL_CAP + 1); k++) {
+            json[n++] = 'x';
+        }
+        if (escaped) {
+            memcpy(json + n, "\\u00e9", 6); /* two bytes: MATERIAL_CAP + 1 decoded */
+            n += 6;
+        }
+        json[n++] = '"';
+        memset(buf, 0x5a, sizeof buf);
+        c.p = json;
+        c.end = json + n;
+        ok = string(&c, buf, sizeof buf, &len);
+        CHECK(!ok, "a value one byte over the buffer is refused (escaped %d)", escaped);
+        for (k = 0; k < sizeof buf; k++) {
+            if (buf[k] != 0) {
+                CHECK(0, "the partial copy is wiped at %zu (escaped %d)", k, escaped);
+                break;
+            }
+        }
+    }
+}
+
 static void a_value_at_the_cap_is_served(void) {
     static uint8_t want[1024];
     char why[256];
@@ -1328,6 +1362,7 @@ int main(void) {
     references_name_only_a_non_empty_name();
     instances_are_independent();
     a_value_at_the_cap_is_served();
+    a_truncated_copy_is_refused_and_wiped();
     every_kept_name_can_be_resolved();
     a_reference_names_name_once_as_a_string();
     a_surrogate_pair_decodes_to_utf8();
