@@ -203,6 +203,23 @@ static int hex_in(volatile int *h) {
     return 0;
 }
 
+/* One UTF-16 code unit in a JSON Unicode escape. Keep decoded digits in wiped scratch. */
+static int hex_quad(struct cursor *c, volatile uint32_t *unit, volatile int *digit) {
+    size_t k;
+    if (c->end - c->p < 4) {
+        return 0;
+    }
+    *unit = 0;
+    for (k = 0; k < 4; k++) {
+        *digit = *c->p++;
+        if (!hex_in(digit)) {
+            return 0;
+        }
+        *unit = *unit * 16 + (uint32_t)*digit;
+    }
+    return 1;
+}
+
 struct string_scratch {
     uint8_t b;
     uint32_t cp, lo;
@@ -277,23 +294,20 @@ static const uint8_t PLAIN[256] = {
 
 /* A run of plain bytes needs no decoding: it is counted, or copied into out, straight from the
  * input. No byte is held in a local, so none is left on the stack; the volatile scratch below is
- * kept for the bytes that do need decoding. A run that does not fit answers 0 and copies nothing. */
-static int plain_run(struct cursor *c, uint8_t *out, size_t cap, size_t *n) {
+ * kept for the bytes that do need decoding. Always count the full run, copying up to cap bytes. */
+static void plain_run(struct cursor *c, uint8_t *out, size_t cap, size_t *n) {
     const uint8_t *p = c->p, *end = c->end;
     size_t run;
     while (p < end && PLAIN[*p]) {
         p++;
     }
     run = (size_t)(p - c->p);
-    if (out != 0) {
-        if (run > (cap > *n ? cap - *n : 0)) {
-            return 0;
-        }
-        memcpy(out + *n, c->p, run);
+    if (out != 0 && *n < cap) {
+        size_t room = cap - *n;
+        memcpy(out + *n, c->p, run < room ? run : room);
     }
     c->p = p;
     *n += run;
-    return 1;
 }
 
 /* Decodes the rest of a string whose opening quote and first n bytes string() has consumed. */
@@ -301,12 +315,6 @@ static int string_in(struct cursor *c, uint8_t *out, size_t cap, size_t *len, si
                      volatile struct string_scratch *s) {
     while (c->p < c->end) {
         size_t k, m;
-        if (!plain_run(c, out, cap, &n)) {
-            return 0;
-        }
-        if (c->p >= c->end) {
-            return 0;
-        }
         s->b = *c->p++;
         if (s->b == '"') {
             *len = n;
@@ -317,8 +325,7 @@ static int string_in(struct cursor *c, uint8_t *out, size_t cap, size_t *len, si
         }
         if (s->b != '\\') {
             s->enc[0] = s->b;
-            m = 1;
-            if (s->b >= 0x80 && !utf8_in(c, s, &m)) {
+            if (!utf8_in(c, s, &m)) {
                 return 0;
             }
         } else {
@@ -337,38 +344,20 @@ static int string_in(struct cursor *c, uint8_t *out, size_t cap, size_t *len, si
             case 'r': s->enc[0] = '\r'; break;
             case 't': s->enc[0] = '\t'; break;
             case 'u':
-                if (c->end - c->p < 4) {
+                if (!hex_quad(c, &s->cp, &s->h)) {
                     return 0;
                 }
-                s->cp = 0;
-                for (k = 0; k < 4; k++) {
-                    s->h = c->p[k];
-                    if (!hex_in(&s->h)) {
-                        return 0;
-                    }
-                    s->cp = s->cp * 16 + (uint32_t)s->h;
-                }
-                c->p += 4;
                 if (s->cp >= 0xDC00 && s->cp <= 0xDFFF) {
                     return 0;
                 }
                 if (s->cp >= 0xD800 && s->cp <= 0xDBFF) {
-
-                    s->lo = 0;
-                    if (c->end - c->p < 6 || c->p[0] != '\\' || c->p[1] != 'u') {
+                    if (c->end - c->p < 2 || c->p[0] != '\\' || c->p[1] != 'u') {
                         return 0;
                     }
-                    for (k = 0; k < 4; k++) {
-                        s->h = c->p[2 + k];
-                        if (!hex_in(&s->h)) {
-                            return 0;
-                        }
-                        s->lo = s->lo * 16 + (uint32_t)s->h;
-                    }
-                    if (s->lo < 0xDC00 || s->lo > 0xDFFF) {
+                    c->p += 2;
+                    if (!hex_quad(c, &s->lo, &s->h) || s->lo < 0xDC00 || s->lo > 0xDFFF) {
                         return 0;
                     }
-                    c->p += 6;
                     s->cp = 0x10000 + ((s->cp - 0xD800) << 10) + (s->lo - 0xDC00);
                 }
                 if (s->cp < 0x80) {
@@ -394,19 +383,19 @@ static int string_in(struct cursor *c, uint8_t *out, size_t cap, size_t *len, si
                 return 0;
             }
         }
-        for (k = 0; k < m; k++) {
-            if (out != 0) {
-                if (n >= cap) {
-                    return 0;
-                }
-                out[n] = s->enc[k];
+        if (out != 0 && n < cap) {
+            size_t room = cap - n;
+            for (k = 0; k < m && k < room; k++) {
+                out[n + k] = s->enc[k];
             }
-            n++;
         }
+        n += m;
+        plain_run(c, out, cap, &n);
     }
     return 0;
 }
 
+/* Validate the entire string, report its decoded length, and copy at most cap bytes. */
 static int string(struct cursor *c, uint8_t *out, size_t cap, size_t *len) {
     size_t n = 0;
     int r;
@@ -415,9 +404,7 @@ static int string(struct cursor *c, uint8_t *out, size_t cap, size_t *len) {
     }
     c->p++;
     /* Most strings are plain bytes to the closing quote: no scratch to set up or wipe. */
-    if (!plain_run(c, out, cap, &n)) {
-        return 0;
-    }
+    plain_run(c, out, cap, &n);
     if (c->p < c->end && *c->p == '"') {
         c->p++;
         *len = n;
@@ -570,14 +557,9 @@ static int one_object(const uint8_t *ptr, size_t len, size_t *names) {
     return c.p == c.end;
 }
 
-/* Steps over one value of text one_object() accepted. A string is stepped over by its closing quote
- * (the first one an even run of backslashes precedes), so nothing of it is decoded or held. */
-static int skip(struct cursor *c) {
+/* Find the closing quote of a stored material after open validated its JSON. */
+static int skip_string(struct cursor *c) {
     const uint8_t *p, *quote, *b;
-    ws(c);
-    if (c->p >= c->end || *c->p != '"') {
-        return value(c, 1, 0);
-    }
     for (p = c->p + 1; (quote = memchr(p, '"', (size_t)(c->end - p))) != 0; p = quote + 1) {
         for (b = quote; b > p && b[-1] == '\\'; b--) {
         }
@@ -595,12 +577,10 @@ __attribute__((noinline)) static int key_is_decoded(struct cursor *c, const uint
                                                     size_t want_len) {
     uint8_t key[MATERIAL_CAP];
     size_t n;
-    struct cursor probe = *c;
-    if (!string(&probe, key, sizeof key, &n)) {
-        return string(c, 0, 0, &n) ? 0 : -1;
+    if (!string(c, key, sizeof key, &n)) {
+        return -1;
     }
-    *c = probe;
-    return n == want_len && memcmp(key, want, n) == 0;
+    return n <= sizeof key && n == want_len && memcmp(key, want, n) == 0;
 }
 
 static int key_is(struct cursor *c, const uint8_t *want, size_t want_len) {
@@ -608,7 +588,7 @@ static int key_is(struct cursor *c, const uint8_t *want, size_t want_len) {
     size_t n = 0;
     const uint8_t *from;
     if (probe.p >= probe.end || *probe.p != '"') {
-        return key_is_decoded(c, want, want_len);
+        return -1;
     }
     /* A key of plain bytes is its own decoding: compare it in place, with no copy. */
     probe.p++;
@@ -689,7 +669,7 @@ static const char *values_refusal(struct cursor *c, const uint8_t *settings, uin
         struct cursor key = *c;
         ws(c);
         at = c->p;
-        if (!string(c, name, sizeof name, &n)) {
+        if (!string(c, name, sizeof name, &n) || n > sizeof name) {
             return NAME_TOO_LARGE;
         }
         if (n == 0) {
@@ -703,7 +683,7 @@ static const char *values_refusal(struct cursor *c, const uint8_t *settings, uin
         ws(c);
         c->p++;
         ws(c);
-        if (c->p >= c->end || *c->p != '"' || !string(c, 0, 0, &n)) {
+        if (!string(c, 0, 0, &n)) {
             return NOT_STRINGS;
         }
         if (n == 0) {
@@ -780,54 +760,67 @@ static const char *settings_refusal(const uint8_t *ptr, size_t len, uint16_t *of
     }
 }
 
-/* One walk over a reference that one_object() accepted: where its first `name` value starts, and
- * whether it has another key or a second `name`. The answer is the one the separate "is there a
- * `name`" and "is `name` the only member" walks gave, in the same order of refusals. */
-enum reference_shape { REF_NAMED, REF_NO_NAME, REF_OTHER_KEY, REF_NAME_TWICE };
+static const char NOT_REFERENCE_OBJECT[] = "secret settings are not a JSON object";
 
-static enum reference_shape reference_name(const uint8_t *ptr, size_t len, struct cursor *at) {
-    int count = 0, other = 0;
-    struct cursor c;
-    c.p = ptr;
-    c.end = ptr + len;
+/* Validate the outer object and decode its first name in the same pass. Complete syntax
+ * validation before reporting shape errors, including when the first name exceeds the cap. */
+static const char *reference_name(bb_bytes ref, uint8_t *name, size_t *len) {
+    struct cursor c = { ref.ptr, ref.ptr + ref.len };
+    const char *name_error = MISSING_NAME;
+    unsigned names = 0;
+    int other = 0;
     ws(&c);
-    c.p++;
-    ws(&c);
-    if (c.p < c.end && *c.p == '}') {
-        return REF_NO_NAME;
+    if (c.p == c.end || *c.p++ != '{') {
+        return NOT_REFERENCE_OBJECT;
     }
-    for (;;) {
-        int is;
-        ws(&c);
-        is = key_is(&c, (const uint8_t *)"name", sizeof "name" - 1);
-        if (is < 0) {
-            return count != 0 ? REF_OTHER_KEY : REF_NO_NAME;
-        }
-        ws(&c);
-        c.p++;
-        ws(&c);
-        if (is == 0) {
-            other = 1;
-        } else if (count++ == 0) {
-            *at = c;
-        }
-        if (!skip(&c)) {
-            return count != 0 ? REF_OTHER_KEY : REF_NO_NAME;
-        }
-        ws(&c);
-        if (c.p < c.end && *c.p == ',') {
+    ws(&c);
+    if (c.p < c.end && *c.p != '}') {
+        for (;;) {
+            int is = key_is(&c, (const uint8_t *)"name", sizeof "name" - 1);
+            ws(&c);
+            if (is < 0 || c.p == c.end || *c.p++ != ':') {
+                return BAD_REFERENCE_OBJECT;
+            }
+            ws(&c);
+            if (is && names == 0 && c.p < c.end && *c.p == '"') {
+                if (!string(&c, name, MATERIAL_CAP, len)) {
+                    return BAD_REFERENCE_OBJECT;
+                }
+                name_error = *len == 0 ? "`name` in secret reference settings must not be blank" : 0;
+            } else if (!value(&c, 1, 0)) {
+                return BAD_REFERENCE_OBJECT;
+            }
+            names += (unsigned)is;
+            other |= !is;
+            ws(&c);
+            if (c.p == c.end || *c.p != ',') {
+                break;
+            }
             c.p++;
-            continue;
+            ws(&c);
         }
-        break;
     }
-    if (count == 0) {
-        return REF_NO_NAME;
+    if (c.p == c.end || *c.p++ != '}') {
+        return BAD_REFERENCE_OBJECT;
     }
-    if (other) {
-        return REF_OTHER_KEY;
+    ws(&c);
+    if (c.p != c.end) {
+        return BAD_REFERENCE_OBJECT;
     }
-    return count == 1 ? REF_NAMED : REF_NAME_TWICE;
+    if (names && other) {
+        return "c secret reference names only settings.name (fail-closed)";
+    }
+    if (names > 1) {
+        return "c secret reference names settings.name once (fail-closed)";
+    }
+    return name_error;
+}
+
+/* MIN-3 record bodies are padded to eight bytes on the wire. */
+#define RECORD_ALIGNMENT 8u
+static uint64_t padded_body_len(uint32_t len) {
+    const uint64_t mask = RECORD_ALIGNMENT - 1u;
+    return (len + mask) & ~mask;
 }
 
 /* Appends one record of len body bytes to the answer, growing it through h->grow (never realloc: the
@@ -837,10 +830,10 @@ static uint8_t *reserve_record(const bb_host *h, bb_raw_out *o, uint16_t tag, si
     size_t need;
     bb_rec_head head;
     uint8_t *at;
-    if (len > (size_t)UINT32_MAX - 7u) {
+    if (len > (size_t)UINT32_MAX - (RECORD_ALIGNMENT - 1u)) {
         return 0;
     }
-    need = sizeof head + ((len + 7u) & ~(size_t)7u);
+    need = sizeof head + (size_t)padded_body_len((uint32_t)len);
     if (o->cap - o->len < need && !h->grow(h->ctx, o, need)) {
         return 0;
     }
@@ -947,7 +940,7 @@ static int reference_settings(bb_bytes request, bb_bytes *settings) {
     if (head.tag != BB_TAG_CONFIG || head._r != 0) {
         return 0;
     }
-    padded = ((uint64_t)head.len + 7u) & ~(uint64_t)7u;
+    padded = padded_body_len(head.len);
     if (padded > (uint64_t)(request.len - sizeof head)) {
         return 0;
     }
@@ -973,7 +966,7 @@ static bb_status sc_resolve(const void *inst, const bb_host *h, const bb_call *c
     size_t slot;
     size_t name_len = 0, len = 0, got = 0;
     int escaped;
-    enum reference_shape shape;
+    const char *why;
     struct cursor c, probe;
     bb_bytes reference;
     if (s == 0 || call == 0 || call->blobs.len < 1) {
@@ -981,39 +974,17 @@ static bb_status sc_resolve(const void *inst, const bb_host *h, const bb_call *c
     }
     request = bb_call_blob(call, 0);
     if (!reference_settings(request, &reference)) {
-        return invalid(h, out, "secret settings are not a JSON object");
+        return invalid(h, out, NOT_REFERENCE_OBJECT);
     }
     if (reference.len == 0) {
         return invalid(h, out, MISSING_NAME);
     }
-    if (!one_object(reference.ptr, reference.len, 0)) {
-        c.p = reference.ptr;
-        c.end = reference.ptr + reference.len;
-        ws(&c);
-        if (c.p < c.end && *c.p == '{') {
-            return invalid(h, out, BAD_REFERENCE_OBJECT);
-        }
-        return invalid(h, out, "secret settings are not a JSON object");
+    why = reference_name(reference, name, &name_len);
+    if (why != 0) {
+        return bb_fail(h, out, BB_REFUSED, BB_R_INVALID, why);
     }
-    shape = reference_name(reference.ptr, reference.len, &c);
-    if (shape == REF_NO_NAME) {
-        return invalid(h, out, MISSING_NAME);
-    }
-    if (shape == REF_OTHER_KEY) {
-        return invalid(h, out, "c secret reference names only settings.name (fail-closed)");
-    }
-    if (shape == REF_NAME_TWICE) {
-        return invalid(h, out, "c secret reference names settings.name once (fail-closed)");
-    }
-    if (c.p >= c.end || *c.p != '"') {
-        return invalid(h, out, MISSING_NAME);
-    }
-    /* Syntax was checked already, so only a name over the output cap can fail here. */
-    if (!string(&c, name, sizeof name, &name_len)) {
+    if (name_len > sizeof name) {
         return not_found(h, out, NO_SUCH_NAME);
-    }
-    if (name_len == 0) {
-        return invalid(h, out, "`name` in secret reference settings must not be blank");
     }
 
     settings = (const uint8_t *)(s->offsets + s->slot_count);
@@ -1026,7 +997,7 @@ static bb_status sc_resolve(const void *inst, const bb_host *h, const bb_call *c
     c.p++; /* the colon in the validated settings */
     ws(&c);
     probe = c;
-    if (c.p >= c.end || *c.p != '"' || !skip(&probe)) {
+    if (c.p >= c.end || *c.p != '"' || !skip_string(&probe)) {
         return internal(h, out, "resolve: the kept settings hold a malformed value");
     }
     /* A material written with no backslash is its own decoding (open judged it well-formed): it is
