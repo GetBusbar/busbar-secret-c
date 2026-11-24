@@ -170,7 +170,7 @@ static void serves_bytes(const void *inst, const char *reference, const uint8_t 
 static uint8_t *kept(const void *inst, size_t *len) {
     struct instance *s = (struct instance *)(uintptr_t)inst;
     *len = s->settings_len;
-    return s->settings;
+    return (uint8_t *)(s->offsets + s->slot_count);
 }
 
 static int held_copies(const void *inst, const char *needle) {

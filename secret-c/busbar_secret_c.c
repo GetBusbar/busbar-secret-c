@@ -161,12 +161,19 @@ static const uint8_t REFERENCE_SCHEMA[] =
     "}\n"
     ;
 
-/* One open instance: its settings, as given, and nothing else. It is never written after open, so
- * concurrent resolves on it need no lock. */
+/* The immutable instance holds the name offsets followed by one copy of the settings. */
 struct instance {
-    size_t settings_len;
-    uint8_t settings[];
+    uint16_t settings_len;
+    uint16_t slot_count;
+    uint16_t offsets[];
 };
+
+_Static_assert(SETTINGS_CAP <= UINT16_MAX, "every settings offset fits");
+
+/* Even the shortest accepted entry costs eight bytes including its separator. The enclosing
+ * object pays for the last missing separator. Twice that entry bound leaves an empty slot. */
+#define MAX_SLOTS (2 * (SETTINGS_CAP / 8))
+_Static_assert((MAX_SLOTS & (MAX_SLOTS - 1)) == 0, "the lookup table has power-of-two capacity");
 
 /* Every wipe stores through a volatile pointer, so the compiler cannot drop it as a dead store. */
 static void zero(volatile uint8_t *p, size_t n) {
@@ -194,6 +201,23 @@ static int hex_in(volatile int *h) {
     if (*h >= 'a' && *h <= 'f') { *h = *h - 'a' + 10; return 1; }
     if (*h >= 'A' && *h <= 'F') { *h = *h - 'A' + 10; return 1; }
     return 0;
+}
+
+/* One UTF-16 code unit in a JSON Unicode escape. Keep decoded digits in wiped scratch. */
+static int hex_quad(struct cursor *c, volatile uint32_t *unit, volatile int *digit) {
+    size_t k;
+    if (c->end - c->p < 4) {
+        return 0;
+    }
+    *unit = 0;
+    for (k = 0; k < 4; k++) {
+        *digit = *c->p++;
+        if (!hex_in(digit)) {
+            return 0;
+        }
+        *unit = *unit * 16 + (uint32_t)*digit;
+    }
+    return 1;
 }
 
 struct string_scratch {
@@ -270,23 +294,20 @@ static const uint8_t PLAIN[256] = {
 
 /* A run of plain bytes needs no decoding: it is counted, or copied into out, straight from the
  * input. No byte is held in a local, so none is left on the stack; the volatile scratch below is
- * kept for the bytes that do need decoding. A run that does not fit answers 0 and copies nothing. */
-static int plain_run(struct cursor *c, uint8_t *out, size_t cap, size_t *n) {
+ * kept for the bytes that do need decoding. Always count the full run, copying up to cap bytes. */
+static void plain_run(struct cursor *c, uint8_t *out, size_t cap, size_t *n) {
     const uint8_t *p = c->p, *end = c->end;
     size_t run;
     while (p < end && PLAIN[*p]) {
         p++;
     }
     run = (size_t)(p - c->p);
-    if (out != 0) {
-        if (run > (cap > *n ? cap - *n : 0)) {
-            return 0;
-        }
-        memcpy(out + *n, c->p, run);
+    if (out != 0 && *n < cap) {
+        size_t room = cap - *n;
+        memcpy(out + *n, c->p, run < room ? run : room);
     }
     c->p = p;
     *n += run;
-    return 1;
 }
 
 /* Decodes the rest of a string whose opening quote and first n bytes string() has consumed. */
@@ -294,12 +315,6 @@ static int string_in(struct cursor *c, uint8_t *out, size_t cap, size_t *len, si
                      volatile struct string_scratch *s) {
     while (c->p < c->end) {
         size_t k, m;
-        if (!plain_run(c, out, cap, &n)) {
-            return 0;
-        }
-        if (c->p >= c->end) {
-            return 0;
-        }
         s->b = *c->p++;
         if (s->b == '"') {
             *len = n;
@@ -310,8 +325,7 @@ static int string_in(struct cursor *c, uint8_t *out, size_t cap, size_t *len, si
         }
         if (s->b != '\\') {
             s->enc[0] = s->b;
-            m = 1;
-            if (s->b >= 0x80 && !utf8_in(c, s, &m)) {
+            if (!utf8_in(c, s, &m)) {
                 return 0;
             }
         } else {
@@ -330,38 +344,20 @@ static int string_in(struct cursor *c, uint8_t *out, size_t cap, size_t *len, si
             case 'r': s->enc[0] = '\r'; break;
             case 't': s->enc[0] = '\t'; break;
             case 'u':
-                if (c->end - c->p < 4) {
+                if (!hex_quad(c, &s->cp, &s->h)) {
                     return 0;
                 }
-                s->cp = 0;
-                for (k = 0; k < 4; k++) {
-                    s->h = c->p[k];
-                    if (!hex_in(&s->h)) {
-                        return 0;
-                    }
-                    s->cp = s->cp * 16 + (uint32_t)s->h;
-                }
-                c->p += 4;
                 if (s->cp >= 0xDC00 && s->cp <= 0xDFFF) {
                     return 0;
                 }
                 if (s->cp >= 0xD800 && s->cp <= 0xDBFF) {
-
-                    s->lo = 0;
-                    if (c->end - c->p < 6 || c->p[0] != '\\' || c->p[1] != 'u') {
+                    if (c->end - c->p < 2 || c->p[0] != '\\' || c->p[1] != 'u') {
                         return 0;
                     }
-                    for (k = 0; k < 4; k++) {
-                        s->h = c->p[2 + k];
-                        if (!hex_in(&s->h)) {
-                            return 0;
-                        }
-                        s->lo = s->lo * 16 + (uint32_t)s->h;
-                    }
-                    if (s->lo < 0xDC00 || s->lo > 0xDFFF) {
+                    c->p += 2;
+                    if (!hex_quad(c, &s->lo, &s->h) || s->lo < 0xDC00 || s->lo > 0xDFFF) {
                         return 0;
                     }
-                    c->p += 6;
                     s->cp = 0x10000 + ((s->cp - 0xD800) << 10) + (s->lo - 0xDC00);
                 }
                 if (s->cp < 0x80) {
@@ -387,19 +383,19 @@ static int string_in(struct cursor *c, uint8_t *out, size_t cap, size_t *len, si
                 return 0;
             }
         }
-        for (k = 0; k < m; k++) {
-            if (out != 0) {
-                if (n >= cap) {
-                    return 0;
-                }
-                out[n] = s->enc[k];
+        if (out != 0 && n < cap) {
+            size_t room = cap - n;
+            for (k = 0; k < m && k < room; k++) {
+                out[n + k] = s->enc[k];
             }
-            n++;
         }
+        n += m;
+        plain_run(c, out, cap, &n);
     }
     return 0;
 }
 
+/* Validate the entire string, report its decoded length, and copy at most cap bytes. */
 static int string(struct cursor *c, uint8_t *out, size_t cap, size_t *len) {
     size_t n = 0;
     int r;
@@ -408,9 +404,7 @@ static int string(struct cursor *c, uint8_t *out, size_t cap, size_t *len) {
     }
     c->p++;
     /* Most strings are plain bytes to the closing quote: no scratch to set up or wipe. */
-    if (!plain_run(c, out, cap, &n)) {
-        return 0;
-    }
+    plain_run(c, out, cap, &n);
     if (c->p < c->end && *c->p == '"') {
         c->p++;
         *len = n;
@@ -472,7 +466,7 @@ static int number(struct cursor *c) {
     return 1;
 }
 
-static int value(struct cursor *c, int depth) {
+static int value(struct cursor *c, int depth, size_t *names) {
     size_t ignored;
     ws(c);
     if (c->p >= c->end || ((*c->p == '[' || *c->p == '{') && depth >= DEPTH_CAP)) {
@@ -495,7 +489,7 @@ static int value(struct cursor *c, int depth) {
             return 1;
         }
         for (;;) {
-            if (!value(c, depth + 1)) {
+            if (!value(c, depth + 1, names)) {
                 return 0;
             }
             ws(c);
@@ -517,6 +511,9 @@ static int value(struct cursor *c, int depth) {
             return 1;
         }
         for (;;) {
+            if (names != 0 && depth == 1) {
+                (*names)++;
+            }
             ws(c);
             if (!string(c, 0, 0, &ignored)) {
                 return 0;
@@ -526,7 +523,7 @@ static int value(struct cursor *c, int depth) {
                 return 0;
             }
             c->p++;
-            if (!value(c, depth + 1)) {
+            if (!value(c, depth + 1, names)) {
                 return 0;
             }
             ws(c);
@@ -545,7 +542,7 @@ static int value(struct cursor *c, int depth) {
     }
 }
 
-static int one_object(const uint8_t *ptr, size_t len) {
+static int one_object(const uint8_t *ptr, size_t len, size_t *names) {
     struct cursor c;
     if (ptr == 0 || len == 0) {
         return 0;
@@ -553,21 +550,16 @@ static int one_object(const uint8_t *ptr, size_t len) {
     c.p = ptr;
     c.end = ptr + len;
     ws(&c);
-    if (c.p >= c.end || *c.p != '{' || !value(&c, 0)) {
+    if (c.p >= c.end || *c.p != '{' || !value(&c, 0, names)) {
         return 0;
     }
     ws(&c);
     return c.p == c.end;
 }
 
-/* Steps over one value of text one_object() accepted. A string is stepped over by its closing quote
- * (the first one an even run of backslashes precedes), so nothing of it is decoded or held. */
-static int skip(struct cursor *c) {
+/* Find the closing quote of a stored material after open validated its JSON. */
+static int skip_string(struct cursor *c) {
     const uint8_t *p, *quote, *b;
-    ws(c);
-    if (c->p >= c->end || *c->p != '"') {
-        return value(c, 1);
-    }
     for (p = c->p + 1; (quote = memchr(p, '"', (size_t)(c->end - p))) != 0; p = quote + 1) {
         for (b = quote; b > p && b[-1] == '\\'; b--) {
         }
@@ -585,12 +577,10 @@ __attribute__((noinline)) static int key_is_decoded(struct cursor *c, const uint
                                                     size_t want_len) {
     uint8_t key[MATERIAL_CAP];
     size_t n;
-    struct cursor probe = *c;
-    if (!string(&probe, key, sizeof key, &n)) {
-        return string(c, 0, 0, &n) ? 0 : -1;
+    if (!string(c, key, sizeof key, &n)) {
+        return -1;
     }
-    *c = probe;
-    return n == want_len && memcmp(key, want, n) == 0;
+    return n <= sizeof key && n == want_len && memcmp(key, want, n) == 0;
 }
 
 static int key_is(struct cursor *c, const uint8_t *want, size_t want_len) {
@@ -598,7 +588,7 @@ static int key_is(struct cursor *c, const uint8_t *want, size_t want_len) {
     size_t n = 0;
     const uint8_t *from;
     if (probe.p >= probe.end || *probe.p != '"') {
-        return key_is_decoded(c, want, want_len);
+        return -1;
     }
     /* A key of plain bytes is its own decoding: compare it in place, with no copy. */
     probe.p++;
@@ -609,39 +599,6 @@ static int key_is(struct cursor *c, const uint8_t *want, size_t want_len) {
     }
     c->p = probe.p + 1;
     return n == want_len && memcmp(from, want, n) == 0;
-}
-
-/* The walkers below (member, named_before, values_refusal, settings_refusal, reference_name) run
- * only over text one_object() accepted whole, so they step over ':' ',' '{' '}' without
- * re-checking. */
-static int member(struct cursor *c, const uint8_t *want, size_t want_len) {
-    ws(c);
-    if (c->p < c->end && *c->p == '}') {
-        return 0;
-    }
-    for (;;) {
-        int is;
-        ws(c);
-        is = key_is(c, want, want_len);
-        if (is < 0) {
-            return 0;
-        }
-        ws(c);
-        c->p++;
-        ws(c);
-        if (is) {
-            return 1;
-        }
-        if (!skip(c)) {
-            return 0;
-        }
-        ws(c);
-        if (c->p < c->end && *c->p == ',') {
-            c->p++;
-            continue;
-        }
-        return 0;
-    }
 }
 
 static const char NOT_AN_OBJECT[] = "settings: must be a JSON object; nested at most "
@@ -667,38 +624,6 @@ static const char BAD_REFERENCE_OBJECT[] =
     "secret reference settings must be well-formed JSON, nested at most " TEXT(DEPTH_CAP)
     " deep, with no unpaired \\u surrogate";
 
-/* Every name before upto already passed values_refusal(), so each decodes within MATERIAL_CAP
- * and key_is() judges it exactly as a decode-and-compare would. */
-static int named_before(const uint8_t *from, const uint8_t *upto, const uint8_t *end,
-                        const uint8_t *name, size_t len) {
-    struct cursor c;
-    c.p = from;
-    c.end = end;
-    for (;;) {
-        int is;
-        ws(&c);
-        if (c.p >= upto) {
-            return 0;
-        }
-        is = key_is(&c, name, len);
-        if (is != 0) {
-            return is > 0;
-        }
-        ws(&c);
-        c.p++;
-        if (!skip(&c)) {
-            return 0;
-        }
-        ws(&c);
-        c.p++;
-    }
-}
-
-/* A three-probe Bloom filter over the names already read, so the exact (quadratic) named_before()
- * rescan runs only for a name that may have been given before; the answer is the same either
- * way. Names are not secret. */
-#define SEEN_BITS 8192
-
 static uint64_t name_hash(const uint8_t *name, size_t len) {
     uint64_t h = 14695981039346656037u;
     while (len--) {
@@ -713,48 +638,52 @@ static uint64_t name_hash(const uint8_t *name, size_t len) {
     return h;
 }
 
-static const char *values_refusal(struct cursor *c) {
-    const uint8_t *first;
-    uint64_t seen[SEEN_BITS / 64] = { 0 };
+/* Return the matching slot, or the first empty slot on its probe sequence. A match leaves
+ * key positioned just after the name. Every occupied offset names a previously validated key. */
+static size_t name_slot(struct cursor *key, const uint8_t *settings, const uint16_t *offsets,
+                        size_t slot_count, const uint8_t *name, size_t len) {
+    size_t mask = slot_count - 1;
+    size_t at = (size_t)name_hash(name, len) & mask;
+    while (offsets[at] != 0) {
+        key->p = settings + offsets[at];
+        if (key_is(key, name, len) == 1) {
+            break;
+        }
+        at = (at + 1) & mask;
+    }
+    return at;
+}
+
+static const char *values_refusal(struct cursor *c, const uint8_t *settings, uint16_t *offsets,
+                                  size_t slot_count) {
     c->p++;
     ws(c);
     if (c->p < c->end && *c->p == '}') {
         c->p++;
         return 0;
     }
-    first = c->p;
     for (;;) {
         uint8_t name[MATERIAL_CAP];
         const uint8_t *at;
-        size_t n;
+        size_t n, slot;
+        struct cursor key = *c;
         ws(c);
         at = c->p;
-        if (!string(c, name, sizeof name, &n)) {
-
+        if (!string(c, name, sizeof name, &n) || n > sizeof name) {
             return NAME_TOO_LARGE;
         }
         if (n == 0) {
             return EMPTY_NAME;
         }
-        {
-            uint64_t h = name_hash(name, n);
-            int probe, maybe = 1;
-            for (probe = 0; probe < 3; probe++) {
-                size_t bit = (size_t)(h >> (13 * probe)) % SEEN_BITS;
-                uint64_t mask = (uint64_t)1 << (bit % 64);
-                if ((seen[bit / 64] & mask) == 0) {
-                    maybe = 0;
-                    seen[bit / 64] |= mask;
-                }
-            }
-            if (maybe && named_before(first, at, c->end, name, n)) {
-                return NAME_TWICE;
-            }
+        slot = name_slot(&key, settings, offsets, slot_count, name, n);
+        if (offsets[slot] != 0) {
+            return NAME_TWICE;
         }
+        offsets[slot] = (uint16_t)(at - settings);
         ws(c);
         c->p++;
         ws(c);
-        if (c->p >= c->end || *c->p != '"' || !string(c, 0, 0, &n)) {
+        if (!string(c, 0, 0, &n)) {
             return NOT_STRINGS;
         }
         if (n == 0) {
@@ -773,8 +702,10 @@ static const char *values_refusal(struct cursor *c) {
     }
 }
 
-static const char *settings_refusal(const uint8_t *ptr, size_t len) {
+static const char *settings_refusal(const uint8_t *ptr, size_t len, uint16_t *offsets,
+                                    size_t *slot_count) {
     struct cursor c;
+    size_t names = 0;
     int seen = 0;
     if (len == 0) {
         return NO_SETTINGS;
@@ -782,9 +713,16 @@ static const char *settings_refusal(const uint8_t *ptr, size_t len) {
     if (len > SETTINGS_CAP) {
         return TOO_LARGE;
     }
-    if (!one_object(ptr, len)) {
+    if (!one_object(ptr, len, &names)) {
         return NOT_AN_OBJECT;
     }
+    /* Counted during syntax validation, even for escaped keys. A malformed settings shape
+     * may count unrelated members, but only accepted names are ever inserted. */
+    *slot_count = 1;
+    while (*slot_count <= names + names / 2 && *slot_count < MAX_SLOTS) {
+        *slot_count *= 2;
+    }
+    memset(offsets, 0, *slot_count * sizeof *offsets);
     c.p = ptr;
     c.end = ptr + len;
     ws(&c);
@@ -809,7 +747,7 @@ static const char *settings_refusal(const uint8_t *ptr, size_t len) {
         if (c.p >= c.end || *c.p != '{') {
             return NO_VALUES;
         }
-        why = values_refusal(&c);
+        why = values_refusal(&c, ptr, offsets, *slot_count);
         if (why != 0) {
             return why;
         }
@@ -822,54 +760,67 @@ static const char *settings_refusal(const uint8_t *ptr, size_t len) {
     }
 }
 
-/* One walk over a reference that one_object() accepted: where its first `name` value starts, and
- * whether it has another key or a second `name`. The answer is the one the separate "is there a
- * `name`" and "is `name` the only member" walks gave, in the same order of refusals. */
-enum reference_shape { REF_NAMED, REF_NO_NAME, REF_OTHER_KEY, REF_NAME_TWICE };
+static const char NOT_REFERENCE_OBJECT[] = "secret settings are not a JSON object";
 
-static enum reference_shape reference_name(const uint8_t *ptr, size_t len, struct cursor *at) {
-    int count = 0, other = 0;
-    struct cursor c;
-    c.p = ptr;
-    c.end = ptr + len;
+/* Validate the outer object and decode its first name in the same pass. Complete syntax
+ * validation before reporting shape errors, including when the first name exceeds the cap. */
+static const char *reference_name(bb_bytes ref, uint8_t *name, size_t *len) {
+    struct cursor c = { ref.ptr, ref.ptr + ref.len };
+    const char *name_error = MISSING_NAME;
+    unsigned names = 0;
+    int other = 0;
     ws(&c);
-    c.p++;
-    ws(&c);
-    if (c.p < c.end && *c.p == '}') {
-        return REF_NO_NAME;
+    if (c.p == c.end || *c.p++ != '{') {
+        return NOT_REFERENCE_OBJECT;
     }
-    for (;;) {
-        int is;
-        ws(&c);
-        is = key_is(&c, (const uint8_t *)"name", sizeof "name" - 1);
-        if (is < 0) {
-            return count != 0 ? REF_OTHER_KEY : REF_NO_NAME;
-        }
-        ws(&c);
-        c.p++;
-        ws(&c);
-        if (is == 0) {
-            other = 1;
-        } else if (count++ == 0) {
-            *at = c;
-        }
-        if (!skip(&c)) {
-            return count != 0 ? REF_OTHER_KEY : REF_NO_NAME;
-        }
-        ws(&c);
-        if (c.p < c.end && *c.p == ',') {
+    ws(&c);
+    if (c.p < c.end && *c.p != '}') {
+        for (;;) {
+            int is = key_is(&c, (const uint8_t *)"name", sizeof "name" - 1);
+            ws(&c);
+            if (is < 0 || c.p == c.end || *c.p++ != ':') {
+                return BAD_REFERENCE_OBJECT;
+            }
+            ws(&c);
+            if (is && names == 0 && c.p < c.end && *c.p == '"') {
+                if (!string(&c, name, MATERIAL_CAP, len)) {
+                    return BAD_REFERENCE_OBJECT;
+                }
+                name_error = *len == 0 ? "`name` in secret reference settings must not be blank" : 0;
+            } else if (!value(&c, 1, 0)) {
+                return BAD_REFERENCE_OBJECT;
+            }
+            names += (unsigned)is;
+            other |= !is;
+            ws(&c);
+            if (c.p == c.end || *c.p != ',') {
+                break;
+            }
             c.p++;
-            continue;
+            ws(&c);
         }
-        break;
     }
-    if (count == 0) {
-        return REF_NO_NAME;
+    if (c.p == c.end || *c.p++ != '}') {
+        return BAD_REFERENCE_OBJECT;
     }
-    if (other) {
-        return REF_OTHER_KEY;
+    ws(&c);
+    if (c.p != c.end) {
+        return BAD_REFERENCE_OBJECT;
     }
-    return count == 1 ? REF_NAMED : REF_NAME_TWICE;
+    if (names && other) {
+        return "c secret reference names only settings.name (fail-closed)";
+    }
+    if (names > 1) {
+        return "c secret reference names settings.name once (fail-closed)";
+    }
+    return name_error;
+}
+
+/* MIN-3 record bodies are padded to eight bytes on the wire. */
+#define RECORD_ALIGNMENT 8u
+static uint64_t padded_body_len(uint32_t len) {
+    const uint64_t mask = RECORD_ALIGNMENT - 1u;
+    return (len + mask) & ~mask;
 }
 
 /* Appends one record of len body bytes to the answer, growing it through h->grow (never realloc: the
@@ -879,10 +830,10 @@ static uint8_t *reserve_record(const bb_host *h, bb_raw_out *o, uint16_t tag, si
     size_t need;
     bb_rec_head head;
     uint8_t *at;
-    if (len > (size_t)UINT32_MAX - 7u) {
+    if (len > (size_t)UINT32_MAX - (RECORD_ALIGNMENT - 1u)) {
         return 0;
     }
-    need = sizeof head + ((len + 7u) & ~(size_t)7u);
+    need = sizeof head + (size_t)padded_body_len((uint32_t)len);
     if (o->cap - o->len < need && !h->grow(h->ctx, o, need)) {
         return 0;
     }
@@ -915,20 +866,19 @@ static int last_close_wiped = -1;
 #endif
 
 static void wipe_and_free(struct instance *s) {
-    size_t n = s->settings_len;
-    zero(s->settings, n);
+    size_t n = sizeof *s + s->slot_count * sizeof *s->offsets + s->settings_len;
+    zero((volatile uint8_t *)s, n);
 #ifdef BUSBAR_SECRET_C_UNIT
     {
         size_t k;
         last_close_wiped = 1;
         for (k = 0; k < n; k++) {
-            if (s->settings[k] != 0) {
+            if (((const uint8_t *)s)[k] != 0) {
                 last_close_wiped = 0;
             }
         }
     }
 #endif
-    zero((volatile uint8_t *)&s->settings_len, sizeof s->settings_len);
     free(s);
 }
 
@@ -936,6 +886,8 @@ static void wipe_and_free(struct instance *s) {
  * settings. A call without either is a host defect: FAULT, nothing written. */
 static bb_status sc_open(const void *inst, const bb_host *h, const bb_call *call, bb_raw_out *out) {
     struct instance *s;
+    uint16_t offsets[MAX_SLOTS];
+    size_t slot_count, index_bytes;
     bb_instance_rec rec;
     bb_bytes config;
     uint32_t flags;
@@ -945,19 +897,22 @@ static bb_status sc_open(const void *inst, const bb_host *h, const bb_call *call
         return BB_FAULT;
     }
     config = bb_call_blob(call, 0);
-    why = settings_refusal(config.ptr, config.len);
+    why = settings_refusal(config.ptr, config.len, offsets, &slot_count);
     if (why != 0) {
         return bb_fail(h, out, BB_REFUSED, BB_R_CONFIG, why);
     }
     if (flags & BB_OPEN_DRY_RUN) {
         return BB_OK;
     }
-    s = malloc(sizeof *s + config.len);
+    index_bytes = slot_count * sizeof *offsets;
+    s = malloc(sizeof *s + index_bytes + config.len);
     if (s == 0) {
         return bb_fail(h, out, BB_FAILED, BB_F_INTERNAL, "open: out of memory");
     }
-    memcpy(s->settings, config.ptr, config.len);
-    s->settings_len = config.len;
+    s->settings_len = (uint16_t)config.len;
+    s->slot_count = (uint16_t)slot_count;
+    memcpy(s->offsets, offsets, index_bytes);
+    memcpy(s->offsets + slot_count, config.ptr, config.len);
     rec.inst = (uint64_t)(uintptr_t)s;
     if (!bb_put(h, out, BB_TAG_INSTANCE, &rec, (uint32_t)sizeof rec)) {
         wipe_and_free(s);
@@ -985,7 +940,7 @@ static int reference_settings(bb_bytes request, bb_bytes *settings) {
     if (head.tag != BB_TAG_CONFIG || head._r != 0) {
         return 0;
     }
-    padded = ((uint64_t)head.len + 7u) & ~(uint64_t)7u;
+    padded = padded_body_len(head.len);
     if (padded > (uint64_t)(request.len - sizeof head)) {
         return 0;
     }
@@ -1007,9 +962,11 @@ static bb_status sc_resolve(const void *inst, const bb_host *h, const bb_call *c
     bb_bytes request;
     uint8_t name[MATERIAL_CAP];
     uint8_t *body;
+    const uint8_t *settings;
+    size_t slot;
     size_t name_len = 0, len = 0, got = 0;
     int escaped;
-    enum reference_shape shape;
+    const char *why;
     struct cursor c, probe;
     bb_bytes reference;
     if (s == 0 || call == 0 || call->blobs.len < 1) {
@@ -1017,55 +974,30 @@ static bb_status sc_resolve(const void *inst, const bb_host *h, const bb_call *c
     }
     request = bb_call_blob(call, 0);
     if (!reference_settings(request, &reference)) {
-        return invalid(h, out, "secret settings are not a JSON object");
+        return invalid(h, out, NOT_REFERENCE_OBJECT);
     }
     if (reference.len == 0) {
         return invalid(h, out, MISSING_NAME);
     }
-    if (!one_object(reference.ptr, reference.len)) {
-        c.p = reference.ptr;
-        c.end = reference.ptr + reference.len;
-        ws(&c);
-        if (c.p < c.end && *c.p == '{') {
-            return invalid(h, out, BAD_REFERENCE_OBJECT);
-        }
-        return invalid(h, out, "secret settings are not a JSON object");
+    why = reference_name(reference, name, &name_len);
+    if (why != 0) {
+        return bb_fail(h, out, BB_REFUSED, BB_R_INVALID, why);
     }
-    shape = reference_name(reference.ptr, reference.len, &c);
-    if (shape == REF_NO_NAME) {
-        return invalid(h, out, MISSING_NAME);
-    }
-    if (shape == REF_OTHER_KEY) {
-        return invalid(h, out, "c secret reference names only settings.name (fail-closed)");
-    }
-    if (shape == REF_NAME_TWICE) {
-        return invalid(h, out, "c secret reference names settings.name once (fail-closed)");
-    }
-    probe = c;
-    if (!string(&c, name, sizeof name, &name_len)) {
-        /* A well-formed name longer than any kept name names nothing kept. */
-        if (string(&probe, 0, 0, &name_len)) {
-            return not_found(h, out, NO_SUCH_NAME);
-        }
-        return invalid(h, out, MISSING_NAME);
-    }
-    if (name_len == 0) {
-        return invalid(h, out, "`name` in secret reference settings must not be blank");
-    }
-
-    c.p = s->settings;
-    c.end = s->settings + s->settings_len;
-    ws(&c);
-    c.p++;
-    if (!member(&c, (const uint8_t *)"values", sizeof "values" - 1)) {
-        return internal(h, out, "resolve: the kept settings lost `values`");
-    }
-    c.p++;
-    if (!member(&c, name, name_len)) {
+    if (name_len > sizeof name) {
         return not_found(h, out, NO_SUCH_NAME);
     }
+
+    settings = (const uint8_t *)(s->offsets + s->slot_count);
+    c.end = settings + s->settings_len;
+    slot = name_slot(&c, settings, s->offsets, s->slot_count, name, name_len);
+    if (s->offsets[slot] == 0) {
+        return not_found(h, out, NO_SUCH_NAME);
+    }
+    ws(&c);
+    c.p++; /* the colon in the validated settings */
+    ws(&c);
     probe = c;
-    if (c.p >= c.end || *c.p != '"' || !skip(&probe)) {
+    if (c.p >= c.end || *c.p != '"' || !skip_string(&probe)) {
         return internal(h, out, "resolve: the kept settings hold a malformed value");
     }
     /* A material written with no backslash is its own decoding (open judged it well-formed): it is
