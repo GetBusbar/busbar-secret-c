@@ -4,8 +4,9 @@
  *
  * The C test host for busbar-secret-c's tests: a host written against busbar_plugin.h alone, as the
  * C-HEADER driver in busbar-plugin-abi is (no Rust, so no unsafe anywhere in these tests). It owns every
- * answer buffer; its grow moves the answer to a larger zeroed block and wipes the old one, as the host
- * does (I11), and can be told to refuse. It offers no crypto and answers every kind service FAULT:
+ * answer buffer, poisoned rather than zeroed (the header's block is not pre-filled); its grow moves the
+ * answer to a larger block, its unwritten tail poisoned too, and wipes the old one, as the host does
+ * (I11), and can be told to refuse. It offers no crypto and answers every kind service FAULT:
  * the secret plugin calls neither. Each test file includes the plugin source and then this file, so the
  * plugin and its tests are one translation unit (c-check builds each C file in tests alone).
  */
@@ -37,6 +38,9 @@ struct t_seen {
 };
 
 static struct t_seen T_SEEN;
+
+/* The byte every answer buffer, and every grown tail of one, holds before the plugin writes it. */
+#define T_POISON 0xA5
 
 static inline uint64_t t_clock(const void *ctx) {
     (void)ctx;
@@ -84,6 +88,7 @@ static inline bool t_grow(const void *ctx, bb_raw_out *o, size_t need) {
     if (o->len) {
         memcpy(b, o->ptr, o->len);
     }
+    memset(b + o->len, T_POISON, cap - o->len); /* the grown tail is not pre-filled either */
     if (o->cap) {
         memset(o->ptr, 0, o->cap);
     }
@@ -145,16 +150,19 @@ static inline bb_status t_open(const bb_plugin *p, bb_bytes config, uint32_t fla
     return p->open(NULL, t_host(), &call, out);
 }
 
-/* A fresh answer buffer of cap zeroed bytes, as the host hands every entry. The least a host hands is
- * BB_RAW_OUT_MIN (busbar_plugin.h): tests that mean "the host's first buffer" pass that, never a number. */
+/* A fresh answer buffer of cap bytes, as the host hands every entry. The least a host hands is
+ * BB_RAW_OUT_MIN (busbar_plugin.h): tests that mean "the host's first buffer" pass that, never a number.
+ * The header says the block is NOT pre-filled, so it is poisoned: a zero pad or body byte the answer
+ * shows is one the plugin wrote, never one the buffer happened to hold. */
 static inline bb_raw_out t_out(size_t cap) {
     bb_raw_out o;
-    o.ptr = calloc(cap ? cap : 1, 1);
     o.len = 0;
     o.cap = cap ? cap : 1;
+    o.ptr = malloc(o.cap);
     if (o.ptr == NULL) {
         exit(2);
     }
+    memset(o.ptr, T_POISON, o.cap);
     return o;
 }
 

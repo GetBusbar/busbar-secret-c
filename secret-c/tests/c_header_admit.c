@@ -45,6 +45,29 @@ static void the_stamp_states_the_headers_mechanism_and_secret_kind(void) {
     CHECK(s->engine_min.major == 0 && s->engine_max.major == 0xFFFF, "the stamp names no engine range");
     CHECK(memcmp(s->crypto, "external", 8) == 0, "stamp crypto is external");
     CHECK(strcmp((const char *)s->name, "busbar-secret-c") == 0, "stamp name '%s'", (const char *)s->name);
+    {
+        /* The loader composes its own target from the closed table of ABI-1.6.0 §2.3.2 and refuses
+         * an image naming any other spelling. */
+        static const char *const targets[] = { "x86_64-linux-gnu", "aarch64-linux-gnu",
+                                               "x86_64-macos-none", "aarch64-macos-none",
+                                               "x86_64-windows-msvc" };
+        size_t k, zero = 0;
+        int canonical = 0;
+        for (k = 0; k < sizeof targets / sizeof targets[0]; k++) {
+            canonical |= strcmp((const char *)s->target, targets[k]) == 0;
+        }
+        CHECK(canonical, "stamp target '%s' is a canonical spelling", (const char *)s->target);
+        for (k = 0; k < sizeof s->build_id; k++) {
+            zero += s->build_id[k] == 0;
+        }
+#ifdef BB_BUILD_ID_BYTES
+        CHECK(s->flags == 0 && zero < sizeof s->build_id, "a release build states its build id: flags %u",
+              (unsigned)s->flags);
+#else
+        CHECK(s->flags == 1 && zero == sizeof s->build_id,
+              "a local build says STAMP_LOCAL_BUILD with a zero build id: flags %u", (unsigned)s->flags);
+#endif
+    }
     CHECK(p->table != 0 && p->entries == BB_SECRET_ENTRIES && p->size == sizeof(bb_plugin),
           "the header states its size and its one table entry");
     CHECK(p->former_names.len == sizeof "secret-c" - 1 &&
