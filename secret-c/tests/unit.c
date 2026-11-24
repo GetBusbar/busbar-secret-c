@@ -270,7 +270,7 @@ static void a_value_over_the_first_buffer_grows_the_answer(void) {
                   strcmp(why, "resolve: the value does not fit the answer") == 0,
               "a value the host will not grow for is FAILED INTERNAL: status %u '%s'", (unsigned)s,
               why);
-        CHECK(t_zero_from(&o, o.len), "nothing of the value is left past the FAIL record");
+        CHECK(!t_contains(o.ptr, o.cap, "gggggggg"), "nothing of the value is left in the answer");
     } else {
         /* The largest value this plugin can hold fits the first buffer, so a host that refuses every grow
          * is never asked and the value is served. */
@@ -286,7 +286,7 @@ static void a_value_over_the_first_buffer_grows_the_answer(void) {
     close_instance(inst);
 }
 
-/* The one call shape (core 3.0): a call that does not carry what the method reads is a host defect and is
+/* The one call shape (core 2.0): a call that does not carry what the method reads is a host defect and is
  * answered FAULT with nothing written; fields a later host appends past what this plugin reads are ignored. */
 static void a_call_is_read_by_prefix_and_a_short_one_is_a_fault(void) {
     bb_raw_out o = t_out(BB_RAW_OUT_MIN);
@@ -307,6 +307,17 @@ static void a_call_is_read_by_prefix_and_a_short_one_is_a_fault(void) {
           "resolve without its blob is FAULT and writes nothing");
     CHECK(vt()[0](inst, t_host(), NULL, &o) == BB_FAULT && o.len == 0,
           "resolve without a call is FAULT and writes nothing");
+    /* resolve with no instance, resume (it never answers NEED), cancel and close of no instance. */
+    two[0] = t_config_request(t_bytes("{\"name\": \"db\"}"));
+    call = t_call(NULL, 0, two, 1);
+    CHECK(vt()[0](NULL, t_host(), &call, &o) == BB_FAULT && o.len == 0,
+          "resolve without an instance is FAULT and writes nothing");
+    t_drop_request(two[0]);
+    call = t_call(NULL, 0, NULL, 0);
+    CHECK(plugin()->resume(inst, t_host(), &call, &o) == BB_FAULT && o.len == 0,
+          "resume is FAULT and writes nothing");
+    CHECK(plugin()->cancel(inst, 1) == BB_OK, "cancel is a no-op BB_OK");
+    CHECK(plugin()->close(NULL) == BB_FAULT, "close of no instance is FAULT");
     /* resolve with a second blob and a head it does not read: served as if they were absent. */
     two[0] = t_config_request(t_bytes("{\"name\": \"db\"}"));
     two[1] = t_bytes("appended by a later second number");
@@ -399,6 +410,40 @@ static void instances_are_independent(void) {
 }
 
 static char cap_value[1100];
+
+/* string() copies into a fixed buffer: a value one byte over it is refused, never answered as a
+ * shortened success, and the partial destination bytes are wiped. */
+static void a_truncated_copy_is_refused_and_wiped(void) {
+    static uint8_t json[MATERIAL_CAP + 16];
+    uint8_t buf[MATERIAL_CAP];
+    size_t len = 0, k;
+    int escaped;
+    for (escaped = 0; escaped < 2; escaped++) {
+        struct cursor c;
+        size_t n = 0;
+        int ok;
+        json[n++] = '"';
+        for (k = 0; k < (size_t)(escaped ? MATERIAL_CAP - 1 : MATERIAL_CAP + 1); k++) {
+            json[n++] = 'x';
+        }
+        if (escaped) {
+            memcpy(json + n, "\\u00e9", 6); /* two bytes: MATERIAL_CAP + 1 decoded */
+            n += 6;
+        }
+        json[n++] = '"';
+        memset(buf, 0x5a, sizeof buf);
+        c.p = json;
+        c.end = json + n;
+        ok = string(&c, buf, sizeof buf, &len);
+        CHECK(!ok, "a value one byte over the buffer is refused (escaped %d)", escaped);
+        for (k = 0; k < sizeof buf; k++) {
+            if (buf[k] != 0) {
+                CHECK(0, "the partial copy is wiped at %zu (escaped %d)", k, escaped);
+                break;
+            }
+        }
+    }
+}
 
 static void a_value_at_the_cap_is_served(void) {
     static uint8_t want[1024];
@@ -1208,6 +1253,107 @@ static void reference_refusals_keep_their_order(void) {
     close_instance(inst);
 }
 
+/* text = prefix, units copies of unit, tail, suffix. */
+static void put_name(char *text, const char *prefix, const char *unit, size_t units, const char *tail,
+                     const char *suffix) {
+    size_t n = strlen(prefix), u = strlen(unit), k;
+    memcpy(text, prefix, n);
+    for (k = 0; k < units; k++) {
+        memcpy(text + n, unit, u);
+        n += u;
+    }
+    strcpy(text + n, tail);
+    n += strlen(tail);
+    strcpy(text + n, suffix);
+}
+
+/* Names written with \u escapes count their decoded bytes against the 1 KiB cap, which may fall inside
+ * the last character: at the cap the name opens and resolves (escaped or raw), one byte over it is
+ * refused, and a reference one byte over is NOT_FOUND. */
+static void escaped_names_at_and_beyond_the_cap(void) {
+    static const struct {
+        const char *unit, *unit_raw;
+        size_t units;
+        const char *tail, *tail_raw;
+    } cases[] = {
+        { "\\u00e9", "\xC3\xA9", 512, "", "" },                 /* 1024 bytes */
+        { "\\u20ac", "\xE2\x82\xAC", 341, "a", "a" },           /* 1024 bytes */
+        { "\\u00e9", "\xC3\xA9", 512, "a", "a" },               /* 1025 bytes */
+        { "\\u20ac", "\xE2\x82\xAC", 341, "\\u00e9", "\xC3\xA9" }, /* 1025: the cap splits the last */
+    };
+    static char settings[4096], reference[4096];
+    char why[256];
+    uint32_t kind;
+    size_t k;
+    const void *small = open_instance("{\"values\": {\"db\": \"x\"}}");
+    CHECK(small != 0, "opens");
+    for (k = 0; k < sizeof cases / sizeof cases[0]; k++) {
+        size_t decoded = strlen(cases[k].unit_raw) * cases[k].units + strlen(cases[k].tail_raw);
+        put_name(settings, "{\"values\":{\"", cases[k].unit, cases[k].units, cases[k].tail,
+                 "\":\"x\"}}");
+        if (decoded <= MATERIAL_CAP) {
+            const void *inst = open_instance(settings);
+            CHECK(inst != 0, "a %zu-byte escaped name opens", decoded);
+            if (inst == 0) {
+                continue;
+            }
+            put_name(reference, "{\"name\":\"", cases[k].unit, cases[k].units, cases[k].tail, "\"}");
+            serves_bytes(inst, reference, (const uint8_t *)"x", 1);
+            put_name(reference, "{\"name\":\"", cases[k].unit_raw, cases[k].units, cases[k].tail_raw,
+                     "\"}");
+            serves_bytes(inst, reference, (const uint8_t *)"x", 1);
+            close_instance(inst);
+        } else {
+            refused_settings_everywhere(settings, "settings: a `values` name is longer than 1024 bytes, "
+                                                  "the most a reference may name");
+            if (small != 0) {
+                put_name(reference, "{\"name\":\"", cases[k].unit, cases[k].units, cases[k].tail,
+                         "\"}");
+                CHECK(resolve(small, reference, &kind, why, sizeof why) == T_REFUSED &&
+                          kind == KIND_NOT_FOUND,
+                      "a %zu-byte escaped reference is NOT_FOUND: kind=%u '%s'", decoded, kind, why);
+            }
+        }
+    }
+    if (small != 0) {
+        close_instance(small);
+    }
+}
+
+/* An opened instance answers every one of its names and refuses names it does not hold, at counts
+ * around the lookup table's power-of-two sizes: a lookup ends on an empty slot, so the table must never
+ * be full. */
+static void a_full_instance_finds_every_name_and_no_other(void) {
+    static const size_t counts[] = { 256, 512, 599 };
+    static const char *const absent[] = { "{\"name\":\"n9999\"}", "{\"name\":\"absent\"}",
+                                          "{\"name\":\"n\"}" };
+    char why[256], reference[64];
+    uint32_t kind;
+    size_t c, k;
+    for (c = 0; c < sizeof counts / sizeof counts[0]; c++) {
+        const void *inst;
+        many_names_text(counts[c], counts[c], 0);
+        inst = open_instance(many_names);
+        CHECK(inst != 0, "%zu names open", counts[c]);
+        if (inst == 0) {
+            continue;
+        }
+        for (k = 0; k < counts[c]; k++) {
+            snprintf(reference, sizeof reference, "{\"name\":\"n%04u\"}", (unsigned)k);
+            serves_bytes(inst, reference, (const uint8_t *)"v", 1);
+        }
+        snprintf(reference, sizeof reference, "{\"name\":\"n%04u\"}", (unsigned)counts[c]);
+        CHECK(resolve(inst, reference, &kind, why, sizeof why) == T_REFUSED && kind == KIND_NOT_FOUND,
+              "%zu names: the next name is NOT_FOUND: kind=%u '%s'", counts[c], kind, why);
+        for (k = 0; k < sizeof absent / sizeof absent[0]; k++) {
+            CHECK(resolve(inst, absent[k], &kind, why, sizeof why) == T_REFUSED &&
+                      kind == KIND_NOT_FOUND,
+                  "%zu names: %s is NOT_FOUND: kind=%u '%s'", counts[c], absent[k], kind, why);
+        }
+        close_instance(inst);
+    }
+}
+
 int main(void) {
     a_resolve_leaves_no_copy_behind();
     a_value_over_the_first_buffer_grows_the_answer();
@@ -1216,6 +1362,7 @@ int main(void) {
     references_name_only_a_non_empty_name();
     instances_are_independent();
     a_value_at_the_cap_is_served();
+    a_truncated_copy_is_refused_and_wiped();
     every_kept_name_can_be_resolved();
     a_reference_names_name_once_as_a_string();
     a_surrogate_pair_decodes_to_utf8();
@@ -1243,5 +1390,10 @@ int main(void) {
     a_name_given_twice_among_many_is_refused();
     plain_and_escaped_materials_decode_alike();
     reference_refusals_keep_their_order();
+    escaped_names_at_and_beyond_the_cap();
+    a_full_instance_finds_every_name_and_no_other();
+    CHECK(T_SEEN.crypto_calls == 0 && T_SEEN.admits == 0 && T_SEEN.logs == 0,
+          "the plugin calls no crypto, no kind service and no log: crypto %d service %d logs %d",
+          T_SEEN.crypto_calls, T_SEEN.admits, T_SEEN.logs);
     return t_done("secret-c unit");
 }

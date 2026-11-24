@@ -3,7 +3,7 @@
  * Copyright (C) 2026 Busbar Inc and contributors
  *
  * busbar-secret-c: a secret plugin written in C from busbar_plugin.h alone (ABI-MIN3-INTERFACE §7.8,
- * core contract 3, secret kind 3). Its answers are the normative C answers of §7.8:
+ * core contract 2, secret kind 2). Its answers are the normative C answers of §7.8:
  *   describe  D_METHODS(M_RESOLVE), one D_SCHEMA (the settings schema), one D_REF_SCHEMA (the reference
  *             schema); no D_SUGAR, no D_ERRORS.
  *   open      DRY_RUN: judge the settings, BB_OK with no records. Else keep a copy of the settings and
@@ -395,8 +395,10 @@ static int string_in(struct cursor *c, uint8_t *out, size_t cap, size_t *len, si
     return 0;
 }
 
-/* Validate the entire string, report its decoded length, and copy at most cap bytes. */
-static int string(struct cursor *c, uint8_t *out, size_t cap, size_t *len) {
+/* Validate the entire string, report its decoded length, and copy at most cap bytes. Truncation shows
+ * only as *len > cap: for a name that is compared or looked up, never for a value that is served. The
+ * bytes of a failed or truncated copy are wiped. */
+static int string_prefix(struct cursor *c, uint8_t *out, size_t cap, size_t *len) {
     size_t n = 0;
     int r;
     if (c->p >= c->end || *c->p != '"') {
@@ -408,6 +410,9 @@ static int string(struct cursor *c, uint8_t *out, size_t cap, size_t *len) {
     if (c->p < c->end && *c->p == '"') {
         c->p++;
         *len = n;
+        if (out != 0 && n > cap) {
+            zero((volatile uint8_t *)out, cap);
+        }
         return 1;
     }
     {
@@ -418,7 +423,20 @@ static int string(struct cursor *c, uint8_t *out, size_t cap, size_t *len) {
         record_cleared_scratch((const volatile uint8_t *)&scratch, sizeof scratch);
 #endif
     }
+    if (out != 0 && (!r || *len > cap)) {
+        zero((volatile uint8_t *)out, cap);
+    }
     return r;
+}
+
+/* The strict copy: 0 for a malformed string and for one that does not fit cap (out wiped), so a value
+ * is never answered as its shortened prefix. A caller that sizes cap to the length it measured, or
+ * wants only the validation (out 0), is unaffected. */
+static int string(struct cursor *c, uint8_t *out, size_t cap, size_t *len) {
+    if (!string_prefix(c, out, cap, len)) {
+        return 0;
+    }
+    return out == 0 || *len <= cap;
 }
 
 #define literal(c, word) literal_n(c, word, TEXT_LEN(word))
@@ -577,7 +595,7 @@ __attribute__((noinline)) static int key_is_decoded(struct cursor *c, const uint
                                                     size_t want_len) {
     uint8_t key[MATERIAL_CAP];
     size_t n;
-    if (!string(c, key, sizeof key, &n)) {
+    if (!string_prefix(c, key, sizeof key, &n)) {
         return -1;
     }
     return n <= sizeof key && n == want_len && memcmp(key, want, n) == 0;
@@ -783,7 +801,7 @@ static const char *reference_name(bb_bytes ref, uint8_t *name, size_t *len) {
             }
             ws(&c);
             if (is && names == 0 && c.p < c.end && *c.p == '"') {
-                if (!string(&c, name, MATERIAL_CAP, len)) {
+                if (!string_prefix(&c, name, MATERIAL_CAP, len)) {
                     return BAD_REFERENCE_OBJECT;
                 }
                 name_error = *len == 0 ? "`name` in secret reference settings must not be blank" : 0;
@@ -954,7 +972,7 @@ static int reference_settings(bb_bytes request, bb_bytes *settings) {
     return 1;
 }
 
-/* The one call shape (core 3.0): resolve takes no numbers and no texts; its one byte argument, the reference's
+/* The one call shape (core 2.0): resolve takes no numbers and no texts; its one byte argument, the reference's
  * settings, is blobs[0]. A call that carries no blob is a host defect: FAULT, nothing written. Fields the
  * host appends later (more of head, more texts or blobs) are not read. */
 static bb_status sc_resolve(const void *inst, const bb_host *h, const bb_call *call, bb_raw_out *out) {

@@ -4,8 +4,9 @@
  *
  * The C test host for busbar-secret-c's tests: a host written against busbar_plugin.h alone, as the
  * C-HEADER driver in busbar-plugin-abi is (no Rust, so no unsafe anywhere in these tests). It owns every
- * answer buffer; its grow moves the answer to a larger zeroed block and wipes the old one, as the host
- * does (I11), and can be told to refuse. It offers no crypto and answers every kind service FAULT:
+ * answer buffer, poisoned rather than zeroed (the header's block is not pre-filled); its grow moves the
+ * answer to a larger block, its unwritten tail poisoned too, and wipes the old one, as the host does
+ * (I11), and can be told to refuse. It offers no crypto and answers every kind service FAULT:
  * the secret plugin calls neither. Each test file includes the plugin source and then this file, so the
  * plugin and its tests are one translation unit (c-check builds each C file in tests alone).
  */
@@ -37,6 +38,9 @@ struct t_seen {
 };
 
 static struct t_seen T_SEEN;
+
+/* The byte every answer buffer, and every grown tail of one, holds before the plugin writes it. */
+#define T_POISON 0xA5
 
 static inline uint64_t t_clock(const void *ctx) {
     (void)ctx;
@@ -84,6 +88,7 @@ static inline bool t_grow(const void *ctx, bb_raw_out *o, size_t need) {
     if (o->len) {
         memcpy(b, o->ptr, o->len);
     }
+    memset(b + o->len, T_POISON, cap - o->len); /* the grown tail is not pre-filled either */
     if (o->cap) {
         memset(o->ptr, 0, o->cap);
     }
@@ -98,7 +103,7 @@ static inline bb_deployment_id t_deployment(const void *ctx) {
     memset(&d, 0, sizeof d);
     return d;
 }
-/* The one entry for a kind's own host services (core 3.0). A secret has none, so any id is a FAULT. */
+/* The one entry for a kind's own host services (core 2.0). A secret has none, so any id is a FAULT. */
 static inline bb_status t_service(const void *ctx, uint64_t id, const bb_call *call, bb_raw_out *out) {
     (void)ctx;
     (void)id;
@@ -109,14 +114,14 @@ static inline bb_status t_service(const void *ctx, uint64_t id, const bb_call *c
 }
 
 static inline const bb_host *t_host(void) {
-    /* The host table states its own size and its number of entries (core 3.0); entries are only appended. */
+    /* The host table states its own size and its number of entries (core 2.0); entries are only appended. */
     static const bb_host host = { (uint32_t)sizeof(bb_host), 9,       NULL,         t_clock,
                                   t_clock,                   t_random, t_crypto,     t_log,
                                   t_log_level,               t_grow,   t_deployment, t_service };
     return &host;
 }
 
-/* The calls a host makes, through the one call shape (core 3.0): a call record on the stack, numbers in head,
+/* The calls a host makes, through the one call shape (core 2.0): a call record on the stack, numbers in head,
  * byte arguments as blobs, a plain call (session 0), the host's one clock reading in mono_ns. */
 static inline bb_call t_call(const void *head, size_t head_len, const bb_bytes *blobs, size_t n) {
     bb_call call;
@@ -145,16 +150,19 @@ static inline bb_status t_open(const bb_plugin *p, bb_bytes config, uint32_t fla
     return p->open(NULL, t_host(), &call, out);
 }
 
-/* A fresh answer buffer of cap zeroed bytes, as the host hands every entry. The least a host hands is
- * BB_RAW_OUT_MIN (busbar_plugin.h): tests that mean "the host's first buffer" pass that, never a number. */
+/* A fresh answer buffer of cap bytes, as the host hands every entry. The least a host hands is
+ * BB_RAW_OUT_MIN (busbar_plugin.h): tests that mean "the host's first buffer" pass that, never a number.
+ * The header says the block is NOT pre-filled, so it is poisoned: a zero pad or body byte the answer
+ * shows is one the plugin wrote, never one the buffer happened to hold. */
 static inline bb_raw_out t_out(size_t cap) {
     bb_raw_out o;
-    o.ptr = calloc(cap ? cap : 1, 1);
     o.len = 0;
     o.cap = cap ? cap : 1;
+    o.ptr = malloc(o.cap);
     if (o.ptr == NULL) {
         exit(2);
     }
+    memset(o.ptr, T_POISON, o.cap);
     return o;
 }
 
