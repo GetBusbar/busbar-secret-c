@@ -48,7 +48,7 @@ or code point past U+10FFFF); other text is refused as malformed JSON.
 
 ## Build
 
-Against `busbar_plugin.h` from busbar at the commit in `.busbar-ref`
+Against `busbar_plugin.h` from busbar at the ref named in `.busbar-ref`
 (`crates/busbar-plugin-abi/include/`). The supported builds are Linux with GCC or Clang and macOS
 with Clang; Windows toolchains are not currently qualified.
 

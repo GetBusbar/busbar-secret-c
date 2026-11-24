@@ -3,7 +3,7 @@
  * Copyright (C) 2026 Busbar Inc and contributors
  *
  * busbar-secret-c: a secret plugin written in C from busbar_plugin.h alone (ABI-MIN3-INTERFACE §7.8,
- * core contract 3, secret kind 3). Its answers are the normative C answers of §7.8:
+ * core contract 2, secret kind 2). Its answers are the normative C answers of §7.8:
  *   describe  D_METHODS(M_RESOLVE), one D_SCHEMA (the settings schema), one D_REF_SCHEMA (the reference
  *             schema); no D_SUGAR, no D_ERRORS.
  *   open      DRY_RUN: judge the settings, BB_OK with no records. Else keep a copy of the settings and
@@ -954,7 +954,7 @@ static int reference_settings(bb_bytes request, bb_bytes *settings) {
     return 1;
 }
 
-/* The one call shape (core 3.0): resolve takes no numbers and no texts; its one byte argument, the reference's
+/* The one call shape (core 2.0): resolve takes no numbers and no texts; its one byte argument, the reference's
  * settings, is blobs[0]. A call that carries no blob is a host defect: FAULT, nothing written. Fields the
  * host appends later (more of head, more texts or blobs) are not read. */
 static bb_status sc_resolve(const void *inst, const bb_host *h, const bb_call *call, bb_raw_out *out) {

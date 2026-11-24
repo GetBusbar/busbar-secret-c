@@ -286,7 +286,7 @@ static void a_value_over_the_first_buffer_grows_the_answer(void) {
     close_instance(inst);
 }
 
-/* The one call shape (core 3.0): a call that does not carry what the method reads is a host defect and is
+/* The one call shape (core 2.0): a call that does not carry what the method reads is a host defect and is
  * answered FAULT with nothing written; fields a later host appends past what this plugin reads are ignored. */
 static void a_call_is_read_by_prefix_and_a_short_one_is_a_fault(void) {
     bb_raw_out o = t_out(BB_RAW_OUT_MIN);

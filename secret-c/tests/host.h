@@ -98,7 +98,7 @@ static inline bb_deployment_id t_deployment(const void *ctx) {
     memset(&d, 0, sizeof d);
     return d;
 }
-/* The one entry for a kind's own host services (core 3.0). A secret has none, so any id is a FAULT. */
+/* The one entry for a kind's own host services (core 2.0). A secret has none, so any id is a FAULT. */
 static inline bb_status t_service(const void *ctx, uint64_t id, const bb_call *call, bb_raw_out *out) {
     (void)ctx;
     (void)id;
@@ -109,14 +109,14 @@ static inline bb_status t_service(const void *ctx, uint64_t id, const bb_call *c
 }
 
 static inline const bb_host *t_host(void) {
-    /* The host table states its own size and its number of entries (core 3.0); entries are only appended. */
+    /* The host table states its own size and its number of entries (core 2.0); entries are only appended. */
     static const bb_host host = { (uint32_t)sizeof(bb_host), 9,       NULL,         t_clock,
                                   t_clock,                   t_random, t_crypto,     t_log,
                                   t_log_level,               t_grow,   t_deployment, t_service };
     return &host;
 }
 
-/* The calls a host makes, through the one call shape (core 3.0): a call record on the stack, numbers in head,
+/* The calls a host makes, through the one call shape (core 2.0): a call record on the stack, numbers in head,
  * byte arguments as blobs, a plain call (session 0), the host's one clock reading in mono_ns. */
 static inline bb_call t_call(const void *head, size_t head_len, const bb_bytes *blobs, size_t n) {
     bb_call call;
