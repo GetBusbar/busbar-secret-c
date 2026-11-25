@@ -93,6 +93,7 @@ static const bb_stamp STAMP = {
     .flags = STAMP_FLAGS,
     .layout = BB_SECRET_FP,
     .core_layout = BB_CORE_FP,
+    .kind_revision = BB_SECRET_REVISION,
     .kind_minor = BB_SECRET_MINOR,
     .core_minor = BB_CORE_MINOR,
     .engine_min = { 0, 0, 0, 0 },

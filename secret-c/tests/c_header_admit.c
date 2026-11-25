@@ -42,6 +42,7 @@ static void the_stamp_states_the_headers_mechanism_and_secret_kind(void) {
     CHECK(s->kind_minor == BB_SECRET_MINOR && s->core_minor == BB_CORE_MINOR,
           "stamp second numbers %u %u", (unsigned)s->kind_minor, (unsigned)s->core_minor);
     CHECK(s->layout == BB_SECRET_FP && s->core_layout == BB_CORE_FP, "stamp wire fingerprints");
+    CHECK(s->kind_revision == BB_SECRET_REVISION, "stamp kind revision %u", (unsigned)s->kind_revision);
     CHECK(s->engine_min.major == 0 && s->engine_max.major == 0xFFFF, "the stamp names no engine range");
     CHECK(memcmp(s->crypto, "external", 8) == 0, "stamp crypto is external");
     CHECK(strcmp((const char *)s->name, "busbar-secret-c") == 0, "stamp name '%s'", (const char *)s->name);
