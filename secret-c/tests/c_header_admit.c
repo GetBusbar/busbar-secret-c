@@ -129,6 +129,31 @@ static void an_instance_exchanges_host_owned_bytes(void) {
           "one VALUE with the material's bytes, in the host's buffer");
     t_free(&o);
 
+    
+    /* The generic lifecycle: health answers one HEALTH (OK, no reason); drain needs its head and answers OK. */
+    {
+        bb_health_rec health;
+        bb_drain_head drain = { 1000 };
+        bb_call call = t_call(NULL, 0, NULL, 0);
+        o = t_out(BB_RAW_OUT_MIN);
+        CHECK(p->health(inst, t_host(), &call, &o) == BB_OK, "health is BB_OK");
+        CHECK(t_records(&o) == 1 && t_only(&o, BB_TAG_HEALTH, &body, &len) && len == sizeof health,
+              "health answers one HEALTH with no reason");
+        if (t_only(&o, BB_TAG_HEALTH, &body, &len) && len == sizeof health) {
+            memcpy(&health, body, sizeof health);
+            CHECK(health.state == BB_HEALTH_OK, "the instance is healthy: %u", (unsigned)health.state);
+        }
+        CHECK(p->health(NULL, t_host(), &call, &o) == BB_FAULT, "health without an instance is a FAULT");
+        t_free(&o);
+
+        o = t_out(BB_RAW_OUT_MIN);
+        call = t_call(&drain, sizeof drain, NULL, 0);
+        CHECK(p->drain(inst, t_host(), &call, &o) == BB_OK && t_records(&o) == 0, "drain is BB_OK, no records");
+        call = t_call(NULL, 0, NULL, 0);
+        CHECK(p->drain(inst, t_host(), &call, &o) == BB_FAULT, "drain without its head is a FAULT");
+        t_free(&o);
+    }
+
     CHECK(p->close(inst) == BB_OK, "close is BB_OK");
 }
 
