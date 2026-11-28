@@ -1,0 +1,29 @@
+# Conformance cases for the C secret plugin: data for busbar-plugin-conformance (format
+# busbar.conformance.cases/1), run in CI against the built library (job `conformance-kind`). The C tests under
+# secret-c/tests judge the parser, caps and custody; these cases hold the image to the engine's secret suite.
+format = "busbar.conformance.cases/1"
+kind = "secret"
+
+[image]
+former_names = ["secret-c"]
+
+[describe]
+name = "busbar-secret-c"
+schema = true
+# D_REF_SCHEMA (one reference's schema).
+[[describe.items]]
+tag = 0x0181
+
+[[open]]
+name = "settings naming a secret open"
+settings = { values = { db = "s3cr3t" } }
+expect = "ok"
+
+[[secret]]
+name = "named secrets resolve, an unnamed one is not found"
+settings = { values = { db = "s3cr3t", api = "k3y" } }
+known = [
+  { reference = { json = { name = "db" } }, value = "s3cr3t" },
+  { reference = { json = { name = "api" } }, value = "k3y" },
+]
+absent = [{ json = { name = "nothing-by-this-name" } }]
