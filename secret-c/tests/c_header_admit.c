@@ -74,6 +74,7 @@ static void the_stamp_states_the_headers_mechanism_and_secret_kind(void) {
     CHECK(p->former_names.len == sizeof "secret-c" - 1 &&
               memcmp(p->former_names.ptr, "secret-c", p->former_names.len) == 0,
           "former_names is secret-c");
+    CHECK(p->health != 0 && p->drain != 0, "the generic lifecycle entries health and drain are stated");
 }
 
 static void describe_answers_the_methods_and_both_schemas(void) {
