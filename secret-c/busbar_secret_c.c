@@ -92,7 +92,7 @@ static const bb_stamp STAMP = {
     .core_abi = BB_CORE,
     .flags = STAMP_FLAGS,
     .layout = BB_SECRET_FP,
-    .core_layout = BB_CORE_FP,
+    .core_layout = BB_GENERIC_FP,
     .kind_revision = BB_SECRET_REVISION,
     .kind_minor = BB_SECRET_MINOR,
     .core_minor = BB_CORE_MINOR,
@@ -1066,6 +1066,29 @@ static bb_status sc_close(const void *inst) {
     return BB_OK;
 }
 
+/* The generic lifecycle (handshake migration): health answers one HEALTH record (OK, no reason); drain checks its
+ * head and answers OK. This plugin runs no background work, so there is nothing to stop. */
+static bb_status sc_health(const void *inst, const bb_host *h, const bb_call *call, bb_raw_out *out) {
+    (void)call;
+    if (inst == 0) {
+        return BB_FAULT;
+    }
+    bb_health_rec rec = { BB_HEALTH_OK, 0 };
+    if (!bb_put(h, out, BB_TAG_HEALTH, &rec, sizeof rec)) {
+        return bb_fail(h, out, BB_FAILED, BB_F_INTERNAL, "health does not fit");
+    }
+    return BB_OK;
+}
+
+static bb_status sc_drain(const void *inst, const bb_host *h, const bb_call *call, bb_raw_out *out) {
+    (void)h;
+    (void)out;
+    if (inst == 0 || call->head.len < sizeof(bb_drain_head)) {
+        return BB_FAULT;
+    }
+    return BB_OK;
+}
+
 /* The secret table: an array of entries in the kind's method order; its one entry is resolve. */
 static const bb_entry TABLE[BB_SECRET_ENTRIES] = { sc_resolve };
 
@@ -1073,6 +1096,7 @@ static const bb_plugin PLUGIN = {
     (uint32_t)sizeof(bb_plugin), BB_SECRET_ENTRIES, &STAMP, TABLE,
     sc_describe, sc_open, sc_resume, sc_cancel, sc_close,
     { (const uint8_t *)"secret-c", sizeof "secret-c" - 1 },
+    sc_health, sc_drain,
 };
 
 /* The one exported symbol (§7.1). */

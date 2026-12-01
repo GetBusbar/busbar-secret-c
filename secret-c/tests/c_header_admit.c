@@ -41,7 +41,7 @@ static void the_stamp_states_the_headers_mechanism_and_secret_kind(void) {
     CHECK(s->core_abi == BB_CORE, "stamp core %u", (unsigned)s->core_abi);
     CHECK(s->kind_minor == BB_SECRET_MINOR && s->core_minor == BB_CORE_MINOR,
           "stamp second numbers %u %u", (unsigned)s->kind_minor, (unsigned)s->core_minor);
-    CHECK(s->layout == BB_SECRET_FP && s->core_layout == BB_CORE_FP, "stamp wire fingerprints");
+    CHECK(s->layout == BB_SECRET_FP && s->core_layout == BB_GENERIC_FP, "stamp wire fingerprints");
     CHECK(s->kind_revision == BB_SECRET_REVISION, "stamp kind revision %u", (unsigned)s->kind_revision);
     CHECK(s->engine_min.major == 0 && s->engine_max.major == 0xFFFF, "the stamp names no engine range");
     CHECK(memcmp(s->crypto, "external", 8) == 0, "stamp crypto is external");
@@ -74,6 +74,7 @@ static void the_stamp_states_the_headers_mechanism_and_secret_kind(void) {
     CHECK(p->former_names.len == sizeof "secret-c" - 1 &&
               memcmp(p->former_names.ptr, "secret-c", p->former_names.len) == 0,
           "former_names is secret-c");
+    CHECK(p->health != 0 && p->drain != 0, "the generic lifecycle entries health and drain are stated");
 }
 
 static void describe_answers_the_methods_and_both_schemas(void) {
@@ -127,6 +128,31 @@ static void an_instance_exchanges_host_owned_bytes(void) {
               len == strlen("c-abi-bytes") && memcmp(body, "c-abi-bytes", len) == 0,
           "one VALUE with the material's bytes, in the host's buffer");
     t_free(&o);
+
+    
+    /* The generic lifecycle: health answers one HEALTH (OK, no reason); drain needs its head and answers OK. */
+    {
+        bb_health_rec health;
+        bb_drain_head drain = { 1000 };
+        bb_call call = t_call(NULL, 0, NULL, 0);
+        o = t_out(BB_RAW_OUT_MIN);
+        CHECK(p->health(inst, t_host(), &call, &o) == BB_OK, "health is BB_OK");
+        CHECK(t_records(&o) == 1 && t_only(&o, BB_TAG_HEALTH, &body, &len) && len == sizeof health,
+              "health answers one HEALTH with no reason");
+        if (t_only(&o, BB_TAG_HEALTH, &body, &len) && len == sizeof health) {
+            memcpy(&health, body, sizeof health);
+            CHECK(health.state == BB_HEALTH_OK, "the instance is healthy: %u", (unsigned)health.state);
+        }
+        CHECK(p->health(NULL, t_host(), &call, &o) == BB_FAULT, "health without an instance is a FAULT");
+        t_free(&o);
+
+        o = t_out(BB_RAW_OUT_MIN);
+        call = t_call(&drain, sizeof drain, NULL, 0);
+        CHECK(p->drain(inst, t_host(), &call, &o) == BB_OK && t_records(&o) == 0, "drain is BB_OK, no records");
+        call = t_call(NULL, 0, NULL, 0);
+        CHECK(p->drain(inst, t_host(), &call, &o) == BB_FAULT, "drain without its head is a FAULT");
+        t_free(&o);
+    }
 
     CHECK(p->close(inst) == BB_OK, "close is BB_OK");
 }

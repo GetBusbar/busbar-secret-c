@@ -3,7 +3,7 @@
  * Copyright (C) 2026 Busbar Inc and contributors
  *
  * The C test host for busbar-secret-c's tests: a host written against busbar_plugin.h alone, as the
- * C-HEADER driver in busbar-plugin-abi is (no Rust, so no unsafe anywhere in these tests). It owns every
+ * C-HEADER driver in busbar-plugin-sdk is (no Rust, so no unsafe anywhere in these tests). It owns every
  * answer buffer, poisoned rather than zeroed (the header's block is not pre-filled); its grow moves the
  * answer to a larger block, its unwritten tail poisoned too, and wipes the old one, as the host does
  * (I11), and can be told to refuse. It offers no crypto and answers every kind service FAULT:

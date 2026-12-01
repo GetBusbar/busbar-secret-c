@@ -1,5 +1,0 @@
-# The C library and all four test executables use the owner-approved shared template.
-include:
-  - project: example-private/busbar-ci
-    ref: 25d055e6c5144f38148ffaeead9a5e88141411ee
-    file: templates/c.yml

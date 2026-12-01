@@ -39,6 +39,8 @@ INVALID, in the vault plugin's words. An empty material is refused INVALID. The 
 straight into one VALUE record of the host's answer, growing it through the host's `grow`, and the
 plugin keeps no copy of it; every failure goes through `bb_fail`, which zeroes what was written.
 `resume` is FAULT (it never answers NEED), `cancel` a no-op, and `close` wipes and frees the instance.
+`health` answers one HEALTH record, always OK (the instance holds only its settings); `drain` checks its head and
+answers OK (there is no background work to stop). Both FAULT without an instance.
 
 At most 8 KiB of settings (as written), 1 KiB of material per value and 1 KiB for each name (both
 decoded), and JSON nested at most 32 containers deep (the top object is the first; scalars add no
@@ -49,13 +51,13 @@ or code point past U+10FFFF); other text is refused as malformed JSON.
 ## Build
 
 Against `busbar_plugin.h` from busbar at the ref named in `.busbar-ref`
-(`crates/busbar-plugin-abi/include/`). The supported builds are Linux with GCC or Clang and macOS
+(`crates/busbar-plugin-sdk/include/`). The supported builds are Linux with GCC or Clang and macOS
 with Clang; Windows toolchains are not currently qualified.
 
 ```bash
 mkdir -p target
 cc -std=c11 -Wall -Wextra -Werror -pedantic -fPIC -fvisibility=hidden -shared \
-  -I <busbar>/crates/busbar-plugin-abi/include -o target/libbusbar_secret_c.so secret-c/busbar_secret_c.c
+  -I <busbar>/crates/busbar-plugin-sdk/include -o target/libbusbar_secret_c.so secret-c/busbar_secret_c.c
 ```
 
 On macOS use `-dynamiclib` and `target/libbusbar_secret_c.dylib`. A release build passes its build
@@ -74,11 +76,14 @@ sanitizers are run by hand, each test file in turn:
 
 ```bash
 cc -std=c11 -Wall -Wextra -Werror -pedantic -g -O1 -fsanitize=address,undefined \
-  -fno-sanitize-recover=all -I <busbar>/crates/busbar-plugin-abi/include -I secret-c \
+  -fno-sanitize-recover=all -I <busbar>/crates/busbar-plugin-sdk/include -I secret-c \
   -o /tmp/secret-c-unit secret-c/tests/unit.c && /tmp/secret-c-unit
 ```
 
 and once more with `-fsanitize=thread` in place of `-fsanitize=address,undefined`.
+
+`testing/conformance/cases.toml` holds the image to the engine's secret suite: CI's `conformance-kind` job runs
+`busbar-plugin-conformance` against the built library with that data.
 
 ## License
 
