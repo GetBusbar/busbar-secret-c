@@ -83,7 +83,7 @@ cc -std=c11 -Wall -Wextra -Werror -pedantic -g -O1 -fsanitize=address,undefined 
 and once more with `-fsanitize=thread` in place of `-fsanitize=address,undefined`.
 
 `testing/conformance/cases.toml` holds the image to the engine's secret suite: CI's `conformance-kind` job runs
-`busbar-plugin-conformance` against the built library with that data.
+`busbar-plugin-conformance` (busbar-release's runner, crate `crates/busbar-release-plugin-conformance`) against the built library with that data.
 
 ## License
 

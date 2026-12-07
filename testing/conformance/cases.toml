@@ -1,4 +1,4 @@
-# Conformance cases for the C secret plugin: data for busbar-plugin-conformance (format
+# Conformance cases for the C secret plugin: data for busbar-plugin-conformance (busbar-release's runner; format
 # busbar.conformance.cases/1), run in CI against the built library (job `conformance-kind`). The C tests under
 # secret-c/tests judge the parser, caps and custody; these cases hold the image to the engine's secret suite.
 format = "busbar.conformance.cases/1"
