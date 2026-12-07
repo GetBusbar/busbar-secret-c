@@ -21,6 +21,12 @@
  */
 #include "busbar_plugin.h"
 
+/* Unit mode. The host test build selects it with -DBUSBAR_CPLUGIN_UNIT_MODE; BUSBAR_SECRET_C_UNIT stays the
+ * internal spelling (unit.c defines it itself), so either selector works. */
+#if defined(BUSBAR_CPLUGIN_UNIT_MODE) && !defined(BUSBAR_SECRET_C_UNIT)
+#define BUSBAR_SECRET_C_UNIT
+#endif
+
 #include <limits.h> /* on glibc it pulls in <features.h>, which defines __GLIBC__; musl defines no marker */
 #include <stdlib.h>
 #if defined(__APPLE__) && defined(__MACH__)
