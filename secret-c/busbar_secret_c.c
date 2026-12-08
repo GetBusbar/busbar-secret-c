@@ -21,6 +21,7 @@
  */
 #include "busbar_plugin.h"
 
+
 #include <limits.h> /* on glibc it pulls in <features.h>, which defines __GLIBC__; musl defines no marker */
 #include <stdlib.h>
 #if defined(__APPLE__) && defined(__MACH__)
@@ -229,7 +230,7 @@ struct string_scratch {
     uint8_t min, max;
 };
 
-#ifdef BUSBAR_SECRET_C_UNIT
+#ifdef BUSBAR_CPLUGIN_UNIT_MODE
 static int decoding_scratch_cleared = 1;
 
 static void record_cleared_scratch(const volatile uint8_t *bytes, size_t len) {
@@ -420,7 +421,7 @@ static int string_prefix(struct cursor *c, uint8_t *out, size_t cap, size_t *len
         volatile struct string_scratch scratch = { 0 };
         r = string_in(c, out, cap, len, n, &scratch);
         zero((volatile uint8_t *)&scratch, sizeof scratch);
-#ifdef BUSBAR_SECRET_C_UNIT
+#ifdef BUSBAR_CPLUGIN_UNIT_MODE
         record_cleared_scratch((const volatile uint8_t *)&scratch, sizeof scratch);
 #endif
     }
@@ -880,14 +881,14 @@ static bb_status sc_describe(const void *inst, const bb_host *h, const bb_call *
     return BB_OK;
 }
 
-#ifdef BUSBAR_SECRET_C_UNIT
+#ifdef BUSBAR_CPLUGIN_UNIT_MODE
 static int last_close_wiped = -1;
 #endif
 
 static void wipe_and_free(struct instance *s) {
     size_t n = sizeof *s + s->slot_count * sizeof *s->offsets + s->settings_len;
     zero((volatile uint8_t *)s, n);
-#ifdef BUSBAR_SECRET_C_UNIT
+#ifdef BUSBAR_CPLUGIN_UNIT_MODE
     {
         size_t k;
         last_close_wiped = 1;

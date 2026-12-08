@@ -21,8 +21,8 @@
 #include "busbar_plugin.h"
 
 /* One translation unit with the plugin source, in unit mode. */
-#ifndef BUSBAR_SECRET_C_UNIT
-#define BUSBAR_SECRET_C_UNIT
+#ifndef BUSBAR_CPLUGIN_UNIT_MODE
+#define BUSBAR_CPLUGIN_UNIT_MODE
 #endif
 #include "busbar_secret_c.c"
 #include "host.h"
