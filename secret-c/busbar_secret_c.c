@@ -1084,7 +1084,7 @@ static bb_status sc_health(const void *inst, const bb_host *h, const bb_call *ca
 static bb_status sc_drain(const void *inst, const bb_host *h, const bb_call *call, bb_raw_out *out) {
     (void)h;
     (void)out;
-    if (inst == 0 || call->head.len < sizeof(bb_drain_head)) {
+    if (inst == 0 || call == 0 || call->head.len < sizeof(bb_drain_head)) {
         return BB_FAULT;
     }
     return BB_OK;
