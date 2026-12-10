@@ -724,6 +724,11 @@ static void every_escape_class_decodes_into_the_answer(void) {
         { "\\u20ac", "\xE2\x82\xAC", 3 }, { "\\u0000", "\0", 1 },
         { "caf\xC3\xA9", "caf\xC3\xA9", 5 },
         { "\\ud83d\\ude00", "\xF0\x9F\x98\x80", 4 },
+        /* codeaudit round 1: the encoder's one-, two-, three- and four-byte boundaries. */
+        { "\\u007f", "\x7F", 1 }, { "\\u0080", "\xC2\x80", 2 },
+        { "\\u07ff", "\xDF\xBF", 2 }, { "\\u0800", "\xE0\xA0\x80", 3 },
+        { "\\uffff", "\xEF\xBF\xBF", 3 }, { "\\ud800\\udc00", "\xF0\x90\x80\x80", 4 },
+        { "\\udbff\\udfff", "\xF4\x8F\xBF\xBF", 4 },
     };
     char settings[128];
     size_t k;
@@ -873,10 +878,14 @@ static void raw_bytes_must_be_utf8(void) {
         "\xFF", "\x80", "\xC0\x80", "\xC1\x81", "\xC3", "\xE2\x82", "\xE0\x80\x80",
         "\xED\xA0\x80", "\xED\xBF\xBF", "\xF0\x80\x80\x80", "\xF4\x90\x80\x80",
         "\xF5\x80\x80\x80", "\xF8\x88\x80\x80\x80", "a\xC3(b",
+        /* codeaudit round 1: overlong three- and four-byte forms at the E0 and F0 minimums. */
+        "\xE0\x9F\xBF", "\xF0\x8F\xBF\xBF",
     };
     static const char *const served[] = {
         "\xC3\xA9", "\xE2\x82\xAC", "\xED\x9F\xBF", "\xEE\x80\x80", "\xEF\xBF\xBF",
         "\xF0\x9F\x98\x80", "\xF4\x8F\xBF\xBF", "\xC2\x80",
+        /* codeaudit round 1: the smallest three- and four-byte code points (U+0800, U+10000). */
+        "\xE0\xA0\x80", "\xF0\x90\x80\x80",
     };
     char text[128], why[256];
     size_t k;
@@ -1354,6 +1363,26 @@ static void a_full_instance_finds_every_name_and_no_other(void) {
     }
 }
 
+/* codeaudit round 1: describe, given a host that will not grow the answer, fails whole rather than answering a truncated describe. */
+static void describe_with_a_refusing_grow_fails_whole(void) {
+    bb_raw_out o = t_out(BB_RAW_OUT_MIN);
+    uint32_t status = 0, code = 0;
+    char why[256];
+    bb_status s;
+    T_SEEN.grows = 0;
+    T_SEEN.grow_cap = 512;
+    s = t_describe(plugin(), &o);
+    T_SEEN.grow_cap = 0;
+    CHECK(T_SEEN.grows >= 1, "describe outgrows the first buffer and asks the host to grow: %d",
+          T_SEEN.grows);
+    CHECK(s == BB_FAILED && t_fail(&o, &status, &code, why, sizeof why) && status == BB_FAILED &&
+              code == BB_F_INTERNAL && strcmp(why, "describe: the answer does not fit") == 0,
+          "describe over a refused grow is FAILED INTERNAL, one FAIL and no describe records: "
+          "status %u '%s'",
+          (unsigned)s, why);
+    t_free(&o);
+}
+
 int main(void) {
     a_resolve_leaves_no_copy_behind();
     a_value_over_the_first_buffer_grows_the_answer();
@@ -1392,6 +1421,7 @@ int main(void) {
     reference_refusals_keep_their_order();
     escaped_names_at_and_beyond_the_cap();
     a_full_instance_finds_every_name_and_no_other();
+    describe_with_a_refusing_grow_fails_whole();
     CHECK(T_SEEN.crypto_calls == 0 && T_SEEN.admits == 0 && T_SEEN.logs == 0,
           "the plugin calls no crypto, no kind service and no log: crypto %d service %d logs %d",
           T_SEEN.crypto_calls, T_SEEN.admits, T_SEEN.logs);

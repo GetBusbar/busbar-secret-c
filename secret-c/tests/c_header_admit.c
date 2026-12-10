@@ -151,6 +151,7 @@ static void an_instance_exchanges_host_owned_bytes(void) {
         CHECK(p->drain(inst, t_host(), &call, &o) == BB_OK && t_records(&o) == 0, "drain is BB_OK, no records");
         call = t_call(NULL, 0, NULL, 0);
         CHECK(p->drain(inst, t_host(), &call, &o) == BB_FAULT, "drain without its head is a FAULT");
+        CHECK(p->drain(inst, t_host(), NULL, &o) == BB_FAULT, "drain without a call is a FAULT");
         t_free(&o);
     }
 
