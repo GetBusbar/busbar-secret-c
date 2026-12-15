@@ -946,10 +946,10 @@ static bb_status sc_open(const void *inst, const bb_host *h, const bb_call *call
 #define not_found(h, o, text) bb_fail(h, o, BB_REFUSED, BB_R_NOT_FOUND, (text) + 0 * TEXT_LEN(text))
 #define internal(h, o, text) bb_fail(h, o, BB_FAILED, BB_F_INTERNAL, (text) + 0 * TEXT_LEN(text))
 
-/* The reference's `settings` object inside a resolve request: the request leads with one CONFIG record
+/* The reference's `settings` object inside a resolve request: the request is exactly one CONFIG record
  * whose body is the object (§8.2; the loader writes it with encode_reference), read by the records rules
- * of §3 (reserved half zero, the padded body inside the request, the pad zero). 0 when the request does
- * not lead with such a record: it then carries no settings object at all. */
+ * of §3 (reserved half zero, the padded body ending the request exactly, the pad zero). 0 when the request
+ * is not exactly one such record (any byte after it included): it then carries no settings object. */
 static int reference_settings(bb_bytes request, bb_bytes *settings) {
     bb_rec_head head;
     uint64_t padded, k;
@@ -961,7 +961,7 @@ static int reference_settings(bb_bytes request, bb_bytes *settings) {
         return 0;
     }
     padded = padded_body_len(head.len);
-    if (padded > (uint64_t)(request.len - sizeof head)) {
+    if (padded != (uint64_t)(request.len - sizeof head)) {
         return 0;
     }
     for (k = head.len; k < padded; k++) {
