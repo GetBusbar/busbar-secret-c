@@ -1151,6 +1151,49 @@ static void bytes_after_the_config_record_are_refused(void) {
     close_instance(inst);
 }
 
+/* Exactly one CONFIG record still resolves: a body that needs pad (13 bytes, 3 zero pad bytes), one that
+ * needs none (16 bytes), and the record in blobs[0] of a call whose head and blobs a later host widened. */
+static void exactly_one_config_record_resolves_with_additive_fields(void) {
+    static const char exact[] = "{\"name\":\"db\"}   "; /* 16 bytes: no pad */
+    uint8_t rec[32];
+    uint8_t buf[8];
+    char why[256];
+    uint32_t kind;
+    size_t got;
+    bb_bytes request, blobs[3];
+    bb_call call;
+    uint32_t wide[4] = { 0, 7, 7, 7 };
+    bb_raw_out o;
+    const uint8_t *body;
+    uint32_t len;
+    const void *inst = open_instance("{\"values\":{\"db\":\"x\"}}");
+    CHECK(inst != 0, "opens for exact requests");
+    if (inst == 0) {
+        return;
+    }
+    request = framed(rec, sizeof rec, BB_TAG_CONFIG, 0, 13, 0);
+    CHECK(request.len == sizeof(bb_rec_head) + 16 && rec[sizeof(bb_rec_head) + 13] == 0 &&
+              rec[sizeof(bb_rec_head) + 14] == 0 && rec[sizeof(bb_rec_head) + 15] == 0,
+          "the framed request is one record with three zero pad bytes");
+    CHECK(resolve_request(inst, request, buf, sizeof buf, &got, &kind, why, sizeof why) == T_OK &&
+              got == 1 && buf[0] == 'x',
+          "one CONFIG record with zero pad resolves: '%s'", why);
+    CHECK(sizeof exact - 1 == 16, "the unpadded body is 16 bytes");
+    CHECK(resolve_bytes(inst, t_bytes(exact), buf, sizeof buf, &got, &kind, why, sizeof why) == T_OK &&
+              got == 1 && buf[0] == 'x',
+          "one CONFIG record needing no pad resolves: '%s'", why);
+    o = t_out(BB_RAW_OUT_MIN);
+    blobs[0] = framed(rec, sizeof rec, BB_TAG_CONFIG, 0, 13, 0);
+    blobs[1] = t_bytes("appended by a later host");
+    blobs[2] = t_bytes("");
+    call = t_call(wide, sizeof wide, blobs, 3);
+    CHECK(vt()[0](inst, t_host(), &call, &o) == BB_OK && t_records(&o) == 1 &&
+              t_only(&o, BB_TAG_SECRET_VALUE, &body, &len) && len == 1 && body[0] == 'x',
+          "one CONFIG record in blobs[0] resolves past an appended head and blobs");
+    t_free(&o);
+    close_instance(inst);
+}
+
 static char long_key_text[1300];
 
 /* A key longer than any name is still a key. Settings refuse it as an extra setting; a reference
@@ -1449,6 +1492,7 @@ int main(void) {
     a_null_pointer_with_a_length_is_refused();
     a_reference_arrives_as_one_config_record();
     bytes_after_the_config_record_are_refused();
+    exactly_one_config_record_resolves_with_additive_fields();
     a_key_longer_than_any_name_is_an_extra_member();
     the_plain_byte_table_is_printable_ascii_but_quote_and_backslash();
     the_instance_keeps_exactly_its_settings();
