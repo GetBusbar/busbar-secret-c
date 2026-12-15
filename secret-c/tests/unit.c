@@ -1116,6 +1116,41 @@ static void a_reference_arrives_as_one_config_record(void) {
     close_instance(inst);
 }
 
+/* The request is one CONFIG record and nothing else (README, §8.2): a well-formed padded CONFIG record
+ * followed by any byte, a whole zero pad block, or a second CONFIG record is not one record, and is
+ * REFUSED INVALID as no settings object, never resolved from its first record. */
+static void bytes_after_the_config_record_are_refused(void) {
+    static const char *const what[] = {
+        "one zero byte", "one non-zero byte", "seven zero bytes", "a whole zero pad block",
+        "a second CONFIG record",
+    };
+    static const size_t extra[] = { 1, 1, 7, 8, 24 };
+    uint8_t rec[64];
+    char why[256];
+    uint32_t kind;
+    size_t got, k;
+    const void *inst = open_instance("{\"values\":{\"db\":\"x\"}}");
+    CHECK(inst != 0, "opens for trailing-byte requests");
+    if (inst == 0) {
+        return;
+    }
+    for (k = 0; k < sizeof what / sizeof what[0]; k++) {
+        bb_bytes request = framed(rec, sizeof rec, BB_TAG_CONFIG, 0, 13, 0);
+        size_t end = request.len;
+        if (k == 1) {
+            rec[end] = 0x7a;
+        } else if (k == 4) {
+            framed(rec + end, sizeof rec - end, BB_TAG_CONFIG, 0, 13, 0);
+        }
+        request.len = end + extra[k];
+        CHECK(resolve_request(inst, request, 0, 0, &got, &kind, why, sizeof why) == T_REFUSED &&
+                  kind == KIND_INVALID && strcmp(why, "secret settings are not a JSON object") == 0,
+              "a CONFIG record followed by %s is refused as no settings object: kind=%u '%s'", what[k],
+              kind, why);
+    }
+    close_instance(inst);
+}
+
 static char long_key_text[1300];
 
 /* A key longer than any name is still a key. Settings refuse it as an extra setting; a reference
@@ -1413,6 +1448,7 @@ int main(void) {
     malformed_json_tokens_are_refused_as_malformed();
     a_null_pointer_with_a_length_is_refused();
     a_reference_arrives_as_one_config_record();
+    bytes_after_the_config_record_are_refused();
     a_key_longer_than_any_name_is_an_extra_member();
     the_plain_byte_table_is_printable_ascii_but_quote_and_backslash();
     the_instance_keeps_exactly_its_settings();
