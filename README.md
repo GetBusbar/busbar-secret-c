@@ -1,89 +1,225 @@
-# C memory ABI integration test
+# busbar-secret-c
 
-This repository supplies the external C input for Busbar's header-only build, dynamic loading,
-and ABI-refusal tests. It uses the secret kind's MIN-3 entries to exercise host-owned answer
-buffers and the plugin lifecycle. Its repository name and history remain available for
-reproducible test inputs.
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![Busbar](https://img.shields.io/badge/busbar-1.6.0-0A66C2)](https://getbusbar.com)
+[![Plugin kind](https://img.shields.io/badge/kind-secret-2ea043)](https://github.com/GetBusbar/busbar/blob/main/docs/plugins.md)
 
+A reference `kind: secret` plugin written in C against Busbar 1.6.0's memory ABI, using only the
+public header `busbar_plugin.h`: no Rust and no Busbar crate. Its canonical name is
+`busbar-secret-c` and its alias `secret-c` (the one name in its plugin header's former names), so
+`module: secret-c` selects it. It is **not
+linked into the default Busbar 1.6.0 distribution**. It exists as the external C input for Busbar's
+header-only build, dynamic-loading and ABI-refusal tests, and as a worked example for third-party
+plugin authors.
 
 ## What it is for
 
-The plugin is written in C from busbar's MIN-3 header (`busbar_plugin.h`, ABI-MIN3-INTERFACE §7.8)
-alone: no Rust and no busbar crate. It is decision #84's witness (BUSBAR-1.6.0.md): a third party
-builds a busbar plugin from the header alone, and busbar loads it through the same exported
-`busbar_plugin` header as every Rust plugin. Its stamp names it `busbar-secret-c` with crypto
-`external`, and its `former_names` is `secret-c`, so `module: secret-c` selects it.
+The plugin shows that a third party can build a Busbar plugin from the header alone, and that Busbar
+loads it through the same single exported symbol, `busbar_plugin`, as every Rust plugin. It serves
+named secret strings held in its own instance settings. That makes it a test fixture and reference
+implementation, not a production secret backend: its material sits in configuration. For real
+deployments use `env`, `file` or `vault`.
 
-## Settings and references
+Its stamp states:
 
-`{ module: secret-c, settings: { name: db } }` is a reference. The instance's settings name each
-secret and its material:
+| Field | Value |
+|---|---|
+| name | `busbar-secret-c` |
+| version | `1.6.0` (a literal in the source; bumped by hand at release) |
+| kind | `secret` |
+| crypto | `external` |
 
-```json
-{"values": {"db": "s3cr3t", "api": "k3y"}}
+The alias `secret-c` is carried in the plugin header (`PLUGIN`), not the stamp. The one method,
+`resolve`, is the single entry of the secret method table and is what `describe` reports in its
+methods mask.
+
+## Installation (Busbar 1.6.0)
+
+Build the shared library (see [Build](#build)), package it as a plugin tarball with
+`busbar-plugin-pack` ([plugins.md → Signing and packaging](https://github.com/GetBusbar/busbar/blob/main/docs/plugins.md#signing-and-packaging)),
+and drop the tarball into `plugins.dir`:
+
+```sh
+# SIGN_SEED_HEX: your ed25519 signing seed, 64 hex characters (32 bytes).
+# PUBLISHER: your publisher name.
+BUSBAR_SIGN_KEY="$SIGN_SEED_HEX" busbar-plugin-pack pack \
+    --lib target/libbusbar_secret_c.so \
+    --name busbar-secret-c --alias secret-c --kind secret \
+    --version 1.6.0 --publisher "$PUBLISHER" \
+    --license Apache-2.0 \
+    --out busbar-secret-c-1.6.0-x86_64-linux.tar.gz
 ```
 
-`values` is the only setting, given once; any other is refused, and so is an empty value or one
-over 1 KiB, and a name that is empty, over 1 KiB or given twice (every name kept can be asked for),
-at `open` and `open` DRY_RUN alike, REFUSED CONFIG naming why. Settings of no bytes are refused
-(`settings: c requires settings (values); none provided`). Each `open` is its own instance.
+`--alias` is required and must match the alias in the plugin header (`secret-c`). `--name`, `--kind`
+and `--version` must agree with the stamp.
 
-`describe` answers the methods mask (M_RESOLVE), the settings schema (D_SCHEMA) and the reference
-schema (D_REF_SCHEMA), which core's binder judges every reference against before anything resolves.
+A signed tarball is trusted only through an entry under `plugins.trust.publishers` that names the
+publisher, lists the exact plugin names it may sign (here `busbar-secret-c`) and holds its
+non-revoked public key. For local development, `--allow-unsigned` packages an unsigned tarball, but
+only when `BUSBAR_SIGN_KEY` is unset. A set key must be a valid 32-byte hex seed (64 hex digits) and
+then signs. An empty or malformed value makes packaging fail, even with `--allow-unsigned`. Busbar
+loads an unsigned tarball only under `plugins.trust.allow_untrusted: true`. That switch also admits a
+signed tarball from a publisher that no `plugins.trust.publishers` entry names. It never admits an
+unsigned or badly signed tarball that names a configured publisher. `busbar --list-plugins` lists the archives in `plugins.dir`
+with each one's trust status, judged before the native image is admitted. `busbar --validate`
+checks the configuration offline. The packaging guide on Busbar's `main` branch still calls the
+trust switch `allow_unsigned`, but Busbar 1.6.0 accepts only `allow_untrusted`.
 
-`resolve` receives the reference's settings as one CONFIG record (the loader's `encode_reference`);
-a request that is not one is refused INVALID. A reference names one secret: `{"name": "db"}`. A name
-it does not hold is REFUSED NOT_FOUND (`c holds no secret by that name`); a reference that is not
-`{"name": "<non-empty string>"}`, that names another setting, or that names `name` twice is REFUSED
-INVALID, in the vault plugin's words. An empty material is refused INVALID. The material is decoded
-straight into one VALUE record of the host's answer, growing it through the host's `grow`, and the
-plugin keeps no copy of it; every failure goes through `bb_fail`, which zeroes what was written.
-`resume` is FAULT (it never answers NEED), `cancel` a no-op, and `close` wipes and frees the instance.
-`health` answers one HEALTH record, always OK (the instance holds only its settings); `drain` checks its head and
-answers OK (there is no background work to stop). Both FAULT without an instance.
+## Configuration
 
-At most 8 KiB of settings (as written), 1 KiB of material per value and 1 KiB for each name (both
-decoded), and JSON nested at most 32 containers deep (the top object is the first; scalars add no
-level). `\u` escapes decode to UTF-8, a surrogate pair to its 4 bytes; an unpaired surrogate is
-refused. Raw bytes must be well-formed UTF-8 (no stray continuation byte, overlong form, surrogate
-or code point past U+10FFFF); other text is refused as malformed JSON.
+Instance settings go under the top-level `secrets:` map, keyed by the module name. References use
+the canonical form `{ module: secret-c, settings: { name: <name> } }`. The plugin declares no
+shorthand.
+
+```yaml
+plugins:
+  enabled: true
+  dir: plugins
+  trust:
+    allow_untrusted: true    # local development only: admits unsigned and unknown-publisher archives
+
+secrets:
+  secret-c:
+    settings:
+      values:
+        db: s3cr3t
+        api: k3y
+
+providers:
+  openai:
+    api_key: { module: secret-c, settings: { name: api } }
+```
+
+### Instance settings
+
+| Key | Type | Required | Constraints |
+|---|---|---|---|
+| `values` | object of string → string | yes | The only setting, given once. Each name and each secret decodes to 1–1024 UTF-8 bytes. A name may appear only once. An empty map `{}` is accepted. |
+
+Any other key is refused, as is a non-string entry, an empty name or value, a name or value over
+1 KiB, or a duplicate name. Settings of no bytes are refused
+(`settings: c requires settings (values); none provided`). Every settings refusal is REFUSED CONFIG
+naming why, and `open` with DRY_RUN refuses exactly the settings that `open` refuses. A real `open`
+can still FAIL (INTERNAL) after that point, if the instance cannot be allocated or its INSTANCE
+record does not fit the answer. An `open` call without its flags head or settings blob is a host
+defect and returns FAULT with nothing written. Each `open` is its own instance.
+
+### Reference settings
+
+| Key | Type | Required | Constraints |
+|---|---|---|---|
+| `name` | string | yes | Non-empty. Names one entry of the instance's `values`. |
+
+A reference is exactly `{"name": "<non-empty string>"}`. A name the instance does not hold, including
+one longer than 1 KiB, is REFUSED NOT_FOUND (`c holds no secret by that name`). A reference that is
+not a JSON object, has no string `name`, has a blank `name`, names another key alongside `name` or
+gives `name` twice is REFUSED INVALID.
+
+### Limits
+
+| Limit | Value |
+|---|---|
+| Settings document (as written) | 8 KiB (8192 bytes) |
+| Each `values` name (decoded) | 1 KiB (1024 bytes) |
+| Each secret (decoded) | 1 KiB (1024 bytes) |
+| JSON nesting | 32 containers (the top object counts as the first; scalars add no level) |
+
+Limits count UTF-8 bytes, not characters. `\u` escapes decode to UTF-8 and a surrogate pair to its
+4 bytes. An unpaired surrogate is refused. Raw bytes must be well-formed UTF-8 (RFC 3629): a stray
+continuation byte, an overlong form, a surrogate or a code point past U+10FFFF is refused as
+malformed JSON.
+
+## Behavior
+
+- **`describe`** answers the methods mask (`resolve`), the settings schema (D_SCHEMA) and the
+  reference schema (D_REF_SCHEMA). Busbar's core judges every reference against the reference schema
+  before anything resolves. There is no D_SUGAR (no shorthand) and no D_ERRORS.
+- **`open`** validates the settings and, unless it is a DRY_RUN, keeps one immutable copy of them
+  with a hash index of the names, then answers one INSTANCE record. It has no `migrate` entry: there
+  are no older formats to rewrite.
+- **`resolve`** takes the reference's settings as exactly one CONFIG record (the loader's
+  `encode_reference`): reserved half zero, padded to 8 bytes, zero padding, no trailing bytes.
+  Any other request is REFUSED INVALID. A call with no instance or no request blob is a host defect
+  and returns FAULT with nothing written. Fields the host appends to the call later are not read. The
+  material is decoded straight into one VALUE record of the host's answer, which grows through the
+  host's `grow` callback. The plugin keeps no copy of it.
+- **`resume`** is FAULT (the plugin never answers NEED). **`cancel`** is a no-op.
+  **`close`** wipes and frees the instance.
+- **`health`** answers one HEALTH record whose state is always OK (the instance holds only its
+  settings). If that record does not fit the answer, `health` returns FAILED (INTERNAL).
+  **`drain`** checks its call head and answers OK (there is no background work). Both FAULT without
+  an instance.
+
+## Security
+
+- **Zeroization.** Every REFUSED or FAILED answer goes through `bb_fail`, which zeroes what was
+  already written to the answer. A FAULT return writes nothing to the answer. `close` wipes the instance through volatile stores before freeing it. Decoding scratch and
+  truncated name buffers are wiped the same way.
+- **Fail-closed parsing.** The plugin's own JSON parser enforces the byte, depth, UTF-8 and
+  duplicate-key rules above, beyond what the JSON schemas express. An empty secret is never served.
+- **Loading.** Plugins are off unless `plugins.enabled: true`, and Busbar loads a dropped-in plugin
+  only if its signature verifies against a trusted publisher, or under `allow_untrusted`. This
+  plugin's stamp says crypto `external`, so a Busbar build whose crypto backend admits no external
+  plugins (a FIPS build) refuses it (BUSBAR-6002) whatever `plugins.trust` says. See
+  [plugins.md](https://github.com/GetBusbar/busbar/blob/main/docs/plugins.md).
+
+Report vulnerabilities as described in [SECURITY.md](SECURITY.md).
 
 ## Build
 
-Against `busbar_plugin.h` from busbar at the ref named in `.busbar-ref`
-(`crates/busbar-plugin-sdk/include/`). The supported builds are Linux with GCC or Clang and macOS
-with Clang; Windows toolchains are not currently qualified.
+Build against `busbar_plugin.h` from Busbar 1.6.0 (`crates/busbar-plugin-sdk/include/`, at the Busbar ref
+that `.busbar-ref` pins: a symbolic engine tag, not a branch or a commit hash, which CI resolves to
+one commit per pipeline). Supported builds are Linux (glibc)
+with GCC or Clang, and macOS with Clang, on x86_64 and aarch64. The stamp's target is chosen at
+compile time. The target guard also accepts x86_64 Windows with MSVC (`x86_64-windows-msvc`), but
+that toolchain is not qualified or tested. Any other target, musl included, fails to compile.
 
 ```bash
+# BUSBAR_SDK_INCLUDE: path to crates/busbar-plugin-sdk/include in a Busbar checkout.
 mkdir -p target
 cc -std=c11 -Wall -Wextra -Werror -pedantic -fPIC -fvisibility=hidden -shared \
-  -I <busbar>/crates/busbar-plugin-sdk/include -o target/libbusbar_secret_c.so secret-c/busbar_secret_c.c
+  -I "$BUSBAR_SDK_INCLUDE" -o target/libbusbar_secret_c.so secret-c/busbar_secret_c.c
 ```
 
 On macOS use `-dynamiclib` and `target/libbusbar_secret_c.dylib`. A release build passes its build
-id as `-DBB_BUILD_ID_BYTES=0x..,...` (32 bytes); without it the stamp says STAMP_LOCAL_BUILD.
-The stamp version is a literal (`"1.6.0"`, there is no Cargo here): bump it by hand at release.
+id as `-DBB_BUILD_ID_BYTES=0x..,...` (exactly 32 bytes, checked at compile time). Without it the
+build id is zero and the stamp says STAMP_LOCAL_BUILD.
 
 ## Tests
 
-Each file under `secret-c/tests/` is one translation unit with the plugin source, driven by the C
-test host (`tests/host.h`, written against the public header alone): `c_header_admit.c` (stamp,
-describe, one instance), `unit.c` (settings and reference grammar, decoding, caps and custody),
-`settings_schema.c` (the D_SCHEMA against the plugin's own parser) and `guard.c` (every input
-placed flush against an unreadable page, so a read one byte outside it faults in a plain build).
-CI's c-check builds and runs each one, with the build flags above and no sanitizer. The
-sanitizers are run by hand, each test file in turn:
+Each `.c` file under `secret-c/tests/` is one translation unit that includes the plugin source and
+then the shared C test host `secret-c/tests/host.h`, a header written against the public header
+alone:
+
+| File | Covers |
+|---|---|
+| `c_header_admit.c` | stamp, `describe`, one instance, `health` and `drain` |
+| `unit.c` | settings and reference grammar, decoding, limits and custody (wiping) |
+| `settings_schema.c` | the D_SCHEMA against the plugin's own parser |
+| `guard.c` | every input placed flush against an unreadable page, at the end of the readable region and at its start, so a one-byte overread (end placement) or underread (start placement) faults even without a sanitizer |
+
+CI builds and runs each one with no sanitizer. It shares the library's other flags, but builds the
+library with `-shared` and the test executables with `-I secret-c` instead. Run the sanitizers by hand,
+one test file at a time:
 
 ```bash
 cc -std=c11 -Wall -Wextra -Werror -pedantic -g -O1 -fsanitize=address,undefined \
-  -fno-sanitize-recover=all -I <busbar>/crates/busbar-plugin-sdk/include -I secret-c \
-  -o /tmp/secret-c-unit secret-c/tests/unit.c && /tmp/secret-c-unit
+  -fno-sanitize-recover=all -I "$BUSBAR_SDK_INCLUDE" -I secret-c \
+  -o target/secret-c-unit secret-c/tests/unit.c && target/secret-c-unit
 ```
 
-and once more with `-fsanitize=thread` in place of `-fsanitize=address,undefined`.
+Then repeat with `-fsanitize=thread` in place of `-fsanitize=address,undefined`.
 
-`testing/conformance/cases.toml` holds the image to the engine's secret suite: CI's `conformance-kind` job runs
-`busbar-plugin-conformance` (busbar-release's runner, crate `crates/busbar-release-plugin-conformance`) against the built library with that data.
+### Conformance
+
+[`testing/conformance/cases.toml`](testing/conformance/cases.toml) holds this plugin's data for
+Busbar's secret-kind conformance suite: the expected stamp name and former names, a reference
+schema in `describe`, settings that open, two names that resolve to their values, and one that is
+not found. CI runs the suite against the built library.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
