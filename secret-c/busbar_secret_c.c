@@ -58,8 +58,10 @@
 #elif defined(__aarch64__) && defined(__APPLE__) && defined(__MACH__) && defined(TARGET_OS_OSX) &&  \
     TARGET_OS_OSX
 #define STAMP_TARGET "aarch64-macos-none"
-#elif defined(_WIN64) && defined(_M_X64) && defined(_MSC_VER)
+#elif defined(_WIN64) && defined(_M_X64) && defined(_MSC_VER) && defined(__clang__)
 #define STAMP_TARGET "x86_64-windows-msvc"
+#elif defined(_WIN64) && defined(_M_X64) && defined(_MSC_VER)
+#error "busbar: Windows builds require clang-cl (pure MSVC cl.exe is unsupported)"
 #else
 #error "busbar: unsupported plugin target"
 #endif
