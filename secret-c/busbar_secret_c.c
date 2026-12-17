@@ -70,6 +70,14 @@
  * id is zero and the stamp says STAMP_LOCAL_BUILD (1). */
 #ifdef BB_BUILD_ID_BYTES
 _Static_assert(sizeof((unsigned char[]){ BB_BUILD_ID_BYTES }) == 32, "BB_BUILD_ID_BYTES names 32 bytes");
+/* A release id of all zeros would be read as a local build: refuse it at compile time. */
+#define BUILD_ID_OR(...) BUILD_ID_OR_(__VA_ARGS__)
+#define BUILD_ID_OR_(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17,   \
+                     a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31)              \
+    ((a0) | (a1) | (a2) | (a3) | (a4) | (a5) | (a6) | (a7) | (a8) | (a9) | (a10) | (a11) | (a12) |      \
+     (a13) | (a14) | (a15) | (a16) | (a17) | (a18) | (a19) | (a20) | (a21) | (a22) | (a23) | (a24) |   \
+     (a25) | (a26) | (a27) | (a28) | (a29) | (a30) | (a31))
+_Static_assert((BUILD_ID_OR(BB_BUILD_ID_BYTES) & 0xFF) != 0, "BB_BUILD_ID_BYTES is not all zero");
 #define STAMP_FLAGS 0u
 #define STAMP_BUILD_ID { BB_BUILD_ID_BYTES }
 #else
@@ -165,12 +173,21 @@ static const uint8_t REFERENCE_SCHEMA[] =
     "}\n"
     ;
 
-/* The immutable instance holds the name offsets followed by one copy of the settings. */
+/* The immutable instance holds slot_count name offsets, then each slot's decoded value length, then one
+ * copy of the settings. */
 struct instance {
     uint16_t settings_len;
     uint16_t slot_count;
     uint16_t offsets[];
 };
+
+static size_t instance_size(size_t slot_count, size_t settings_len) {
+    return sizeof(struct instance) + 2 * slot_count * sizeof(uint16_t) + settings_len;
+}
+
+static const uint8_t *instance_settings(const struct instance *s) {
+    return (const uint8_t *)(s->offsets + 2 * (size_t)s->slot_count);
+}
 
 _Static_assert(SETTINGS_CAP <= UINT16_MAX, "every settings offset fits");
 
@@ -677,7 +694,7 @@ static size_t name_slot(struct cursor *key, const uint8_t *settings, const uint1
 }
 
 static const char *values_refusal(struct cursor *c, const uint8_t *settings, uint16_t *offsets,
-                                  size_t slot_count) {
+                                  uint16_t *lengths, size_t slot_count) {
     c->p++;
     ws(c);
     if (c->p < c->end && *c->p == '}') {
@@ -714,6 +731,7 @@ static const char *values_refusal(struct cursor *c, const uint8_t *settings, uin
         if (n > MATERIAL_CAP) {
             return VALUE_TOO_LARGE;
         }
+        lengths[slot] = (uint16_t)n; /* resolve reserves this much and decodes once */
         ws(c);
         if (c->p < c->end && *c->p == ',') {
             c->p++;
@@ -725,7 +743,7 @@ static const char *values_refusal(struct cursor *c, const uint8_t *settings, uin
 }
 
 static const char *settings_refusal(const uint8_t *ptr, size_t len, uint16_t *offsets,
-                                    size_t *slot_count) {
+                                    uint16_t *lengths, size_t *slot_count) {
     struct cursor c;
     size_t names = 0;
     int seen = 0;
@@ -745,6 +763,7 @@ static const char *settings_refusal(const uint8_t *ptr, size_t len, uint16_t *of
         *slot_count *= 2;
     }
     memset(offsets, 0, *slot_count * sizeof *offsets);
+    memset(lengths, 0, *slot_count * sizeof *lengths);
     c.p = ptr;
     c.end = ptr + len;
     ws(&c);
@@ -769,7 +788,7 @@ static const char *settings_refusal(const uint8_t *ptr, size_t len, uint16_t *of
         if (c.p >= c.end || *c.p != '{') {
             return NO_VALUES;
         }
-        why = values_refusal(&c, ptr, offsets, *slot_count);
+        why = values_refusal(&c, ptr, offsets, lengths, *slot_count);
         if (why != 0) {
             return why;
         }

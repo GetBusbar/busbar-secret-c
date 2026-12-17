@@ -13,10 +13,10 @@ Thanks for your interest in improving `busbar-secret-c`.
 ## Layout
 
 Every busbar plugin repo has the same skeleton. This one is a C plugin: `secret-c/` holds its `.c`
-sources, ordinary tests and its declares file. It includes `busbar_plugin.h` and nothing
-else, the header taken from busbar at the commit in `.busbar-ref`. The CI, release and community
-files are rendered by `busbar-release plugin heal` from the fleet template (example-private/busbar-release
-`template/`) and [busbar's plugin registry](https://github.com/GetBusbar/busbar/blob/main/plugins.yaml);
+sources, ordinary tests and its declares file. It includes `busbar_plugin.h` and nothing else,
+the header taken from busbar at the ref `.busbar-ref` names (a symbolic engine tag). The CI, release
+and community files are rendered by `busbar-release plugin heal` from the fleet template
+(example-private/busbar-release `template/`) and [busbar's plugin registry](https://github.com/GetBusbar/busbar/blob/main/plugins.yaml);
 change them there, not here.
 
 ## This repo tests itself against busbar
