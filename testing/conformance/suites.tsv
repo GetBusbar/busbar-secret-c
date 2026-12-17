@@ -1,3 +1,0 @@
-# This C plugin lists no generic suites: the secret-kind suite runs against testing/conformance/cases.toml
-# in CI job `conformance-kind`, and secret-c/tests holds the parser, cap and custody checks.
-# With no suite listed, run.sh exits 0 and says so.
