@@ -885,6 +885,7 @@ static bb_status sc_describe(const void *inst, const bb_host *h, const bb_call *
 
 #ifdef BUSBAR_CPLUGIN_UNIT_MODE
 static int last_close_wiped = -1;
+static size_t last_close_wiped_len;
 #endif
 
 static void wipe_and_free(struct instance *s) {
@@ -894,6 +895,7 @@ static void wipe_and_free(struct instance *s) {
     {
         size_t k;
         last_close_wiped = 1;
+        last_close_wiped_len = n;
         for (k = 0; k < n; k++) {
             if (((const uint8_t *)s)[k] != 0) {
                 last_close_wiped = 0;
