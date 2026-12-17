@@ -81,6 +81,9 @@ static inline bool t_grow(const void *ctx, bb_raw_out *o, size_t need) {
         return false;
     }
     cap = o->len + need > 2 * o->cap ? o->len + need : 2 * o->cap;
+    if (T_SEEN.grow_cap && cap > T_SEEN.grow_cap) {
+        cap = T_SEEN.grow_cap; /* never past the host's max_out, which still holds len + need */
+    }
     b = calloc(cap, 1);
     if (b == NULL) {
         return false;
@@ -270,7 +273,8 @@ static inline size_t t_records(const bb_raw_out *o) {
 }
 
 /* The one record of tag in an answer: 1 when there is exactly one, with its body (NULL and 0 when
- * there is none, so an optimising compiler sees them set on every path). */
+ * there is none, so an optimising compiler sees them set on every path). 0 when the answer is not a
+ * well-formed record run (pads included). */
 static inline int t_only(const bb_raw_out *o, uint16_t tag, const uint8_t **body, uint32_t *len) {
     size_t k;
     int found = 0;
@@ -279,6 +283,9 @@ static inline int t_only(const bb_raw_out *o, uint16_t tag, const uint8_t **body
     uint32_t n;
     *body = 0;
     *len = 0;
+    if (t_records(o) == (size_t)-1) {
+        return 0;
+    }
     for (k = 0; t_record(o, k, &t, &b, &n); k++) {
         if (t == tag) {
             found++;

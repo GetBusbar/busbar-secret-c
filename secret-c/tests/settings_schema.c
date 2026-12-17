@@ -14,7 +14,7 @@ static int validate_text(const char *text, size_t len) {
     bb_raw_out o = t_out(BB_RAW_OUT_MIN);
     bb_bytes config;
     uint32_t status = 0, code = 0;
-    char why[256];
+    char why[256] = { 0 };
     int r;
     config.ptr = (const uint8_t *)text;
     config.len = len;

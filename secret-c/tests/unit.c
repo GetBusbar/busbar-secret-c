@@ -107,7 +107,7 @@ static int validate(const char *settings, char *why, size_t cap) {
 }
 
 static const void *open_instance(const char *settings) {
-    char why[256];
+    char why[256] = { 0 };
     const void *inst = 0;
     open_bytes(t_bytes(settings), 0, &inst, why, sizeof why);
     return inst;
@@ -179,7 +179,7 @@ static int resolve(const void *inst, const char *reference, uint32_t *kind, char
 
 static void serves_bytes(const void *inst, const char *reference, const uint8_t *expected, size_t len) {
     static uint8_t buf[2048];
-    char why[256];
+    char why[256] = { 0 };
     uint32_t kind;
     size_t got;
     int r = resolve_bytes(inst, t_bytes(reference), buf, sizeof buf, &got, &kind, why, sizeof why);
@@ -227,7 +227,7 @@ static void close_wiped(const void *inst, size_t allocated, const char *what) {
 }
 
 static void refused_settings_everywhere(const char *settings, const char *expected) {
-    char why[256];
+    char why[256] = { 0 };
     CHECK(!validate(settings, why, sizeof why) && strcmp(why, expected) == 0,
           "DRY_RUN refusal: '%s'", why);
     CHECK(!open_text(settings, why, sizeof why) && strcmp(why, expected) == 0, "open refusal: '%s'",
@@ -287,7 +287,7 @@ static void a_value_over_the_first_buffer_grows_the_answer(void) {
     static char settings[1200];
     bb_raw_out o;
     uint32_t status = 0, code = 0;
-    char why[256];
+    char why[256] = { 0 };
     const uint8_t *body;
     uint32_t len;
     bb_status s;
@@ -409,7 +409,7 @@ static void a_call_is_read_by_prefix_and_a_short_one_is_a_fault(void) {
 static char big_value[2200];
 
 static void settings_are_judged_whole(void) {
-    char why[256];
+    char why[256] = { 0 };
     size_t k;
     CHECK(validate("{\"values\": {\"db\": \"x\"}}", why, sizeof why), "good settings: %s", why);
     CHECK(!validate("{\"values\": {\"db\": \"x\"}, \"valuse\": {}}", why, sizeof why) &&
@@ -431,7 +431,7 @@ static void settings_are_judged_whole(void) {
 }
 
 static void references_name_only_a_non_empty_name(void) {
-    char why[256];
+    char why[256] = { 0 };
     uint32_t kind;
     const void *inst = open_instance("{\"values\": {\"db\": \"s3cr3t\"}}");
     CHECK(inst != 0, "opens");
@@ -452,7 +452,7 @@ static void references_name_only_a_non_empty_name(void) {
 /* MIN-3 opens one instance per open: two live instances each serve their own values, and a refused
  * open touches neither. */
 static void instances_are_independent(void) {
-    char why[256];
+    char why[256] = { 0 };
     const void *one = open_instance("{\"values\": {\"db\": \"first\"}}");
     const void *two = open_instance("{\"values\": {\"db\": \"second\"}}");
     CHECK(one != 0 && two != 0 && one != two, "two instances open at once");
@@ -508,7 +508,7 @@ static void a_truncated_copy_is_refused_and_wiped(void) {
 
 static void a_value_at_the_cap_is_served(void) {
     static uint8_t want[1024];
-    char why[256];
+    char why[256] = { 0 };
     size_t k;
     const void *inst;
     strcpy(cap_value, "{\"values\": {\"cap\": \"");
@@ -530,7 +530,7 @@ static void a_value_at_the_cap_is_served(void) {
 static char long_name[1100];
 
 static void every_kept_name_can_be_resolved(void) {
-    char why[256];
+    char why[256] = { 0 };
     size_t k;
     CHECK(!validate("{\"values\": {\"a\": \"x\"}, \"values\": {\"b\": \"y\"}}", why, sizeof why) &&
               strcmp(why, "settings: `values` is given more than once") == 0,
@@ -564,7 +564,7 @@ static void every_kept_name_can_be_resolved(void) {
 }
 
 static void a_reference_names_name_once_as_a_string(void) {
-    char why[256];
+    char why[256] = { 0 };
     uint32_t kind;
     const void *inst = open_instance("{\"values\": {\"db\": \"one\"}}");
     CHECK(inst != 0, "opens");
@@ -582,7 +582,7 @@ static void a_reference_names_name_once_as_a_string(void) {
 }
 
 static void a_surrogate_pair_decodes_to_utf8(void) {
-    char why[256];
+    char why[256] = { 0 };
     const void *inst = open_instance("{\"values\": {\"e\": \"a\\ud83d\\ude00b\"}}");
     CHECK(inst != 0, "a surrogate pair opens");
     if (inst != 0) {
@@ -599,7 +599,7 @@ static void a_surrogate_pair_decodes_to_utf8(void) {
 }
 
 static void instance_settings_use_the_shared_grammar(void) {
-    char why[256];
+    char why[256] = { 0 };
     refused_settings_everywhere("", NONE_TEXT);
     refused_settings_everywhere("{}", "settings: `values` is required");
     refused_settings_everywhere("{\"values\": []}", "settings: `values` must be an object");
@@ -609,7 +609,7 @@ static void instance_settings_use_the_shared_grammar(void) {
 }
 
 static void reference_refusals_use_the_vault_grammar(void) {
-    char why[256];
+    char why[256] = { 0 };
     uint32_t kind;
     const void *inst = open_instance("{\"values\": {\"db\": \"s3cr3t\"}}");
     CHECK(inst != 0, "opens");
@@ -632,7 +632,7 @@ static void reference_refusals_use_the_vault_grammar(void) {
 }
 
 static void resolve_refuses_empty_material_in_the_shared_words(void) {
-    char why[256];
+    char why[256] = { 0 };
     uint32_t kind;
     size_t len, k;
     const char *from = "{\"values\": {\"db\": \" \"}}";
@@ -675,7 +675,7 @@ static void prefix_and_escaped_names_resolve_their_own_material(void) {
 
 static void names_at_and_beyond_the_existing_cap(void) {
     static char settings[1100], reference[1100];
-    char why[256];
+    char why[256] = { 0 };
     size_t start, k;
     uint32_t kind;
     const void *inst;
@@ -706,7 +706,7 @@ static void names_at_and_beyond_the_existing_cap(void) {
 
 static void settings_at_the_existing_cap_and_diagnostic_boundaries(void) {
     static char settings[8194];
-    char why[256];
+    char why[256] = { 0 };
     size_t start;
     const void *inst;
     strcpy(settings, "{\"values\":{\"db\":\"x\"}}");
@@ -837,7 +837,7 @@ static void refused_candidates_are_not_echoed_or_kept(void) {
         for (flags = 0; flags <= BB_OPEN_DRY_RUN; flags++) {
             bb_raw_out o = t_out(BB_RAW_OUT_MIN);
             uint32_t status = 0, code = 0;
-            char why[256];
+            char why[256] = { 0 };
             bb_status s = t_open(plugin(), t_bytes(cases[k].settings), flags, &o);
             CHECK(s == BB_REFUSED && t_fail(&o, &status, &code, why, sizeof why) &&
                       code == BB_R_CONFIG && strcmp(why, cases[k].why) == 0,
@@ -854,7 +854,7 @@ static void refused_candidates_are_not_echoed_or_kept(void) {
 
 static void every_escape_decodes_to_its_bytes(void) {
     static const char want[] = "q\"b\\s/\bf\fn\nr\rt\t" "\xE2\x82\xAC" "e";
-    char why[256];
+    char why[256] = { 0 };
     const void *inst = open_instance("{\"values\": {\"e\": \"q\\\"b\\\\s\\/\\bf\\fn\\nr\\rt\\t\\u20ace\"}}");
     CHECK(inst != 0, "every escape opens");
     if (inst != 0) {
@@ -883,7 +883,7 @@ static void nest(size_t n, const char *open_, const char *inner, const char *clo
 }
 
 static void nesting_is_capped(void) {
-    char why[256];
+    char why[256] = { 0 };
     uint32_t kind;
     const void *inst;
     nest(31, "{\"values\": {\"db\": \"x\"}, \"x\": ", "", "}");
@@ -921,7 +921,7 @@ static void nesting_is_capped(void) {
 }
 
 static void the_decoding_scratch_is_wiped(void) {
-    char why[256];
+    char why[256] = { 0 };
     decoding_scratch_cleared = 1;
     CHECK(validate("{\"values\":{\"api\":\"k\\ud83d\\udca9y\"}}", why, sizeof why),
           "the surrogate pair validates: %s", why);
@@ -1027,7 +1027,7 @@ static void every_json_value_type_parses_before_the_settings_rules(void) {
 static void refused_exact_everywhere(const char *text) {
     size_t n = strlen(text);
     uint8_t *exact = malloc(n);
-    char why[256];
+    char why[256] = { 0 };
     bb_bytes b;
     CHECK(exact != 0, "allocates");
     if (exact == 0) {
@@ -1085,7 +1085,7 @@ static void malformed_json_tokens_are_refused_as_malformed(void) {
 /* Bytes with a length but no pointer are not an object (settings) nor a request (resolve): refused,
  * never dereferenced. */
 static void a_null_pointer_with_a_length_is_refused(void) {
-    char why[256];
+    char why[256] = { 0 };
     uint32_t kind;
     size_t got;
     const void *inst;
@@ -1132,7 +1132,7 @@ static void a_reference_arrives_as_one_config_record(void) {
         "a request shorter than a record head",
     };
     uint8_t rec[32];
-    char why[256];
+    char why[256] = { 0 };
     uint32_t kind;
     size_t got, k;
     const void *inst = open_instance("{\"values\":{\"db\":\"x\"}}");
@@ -1187,7 +1187,7 @@ static void bytes_after_the_config_record_are_refused(void) {
     };
     static const size_t extra[] = { 1, 1, 7, 8, 24 };
     uint8_t rec[64];
-    char why[256];
+    char why[256] = { 0 };
     uint32_t kind;
     size_t got, k;
     const void *inst = open_instance("{\"values\":{\"db\":\"x\"}}");
@@ -1218,7 +1218,7 @@ static void exactly_one_config_record_resolves_with_additive_fields(void) {
     static const char exact[] = "{\"name\":\"db\"}   "; /* 16 bytes: no pad */
     uint8_t rec[32];
     uint8_t buf[8];
-    char why[256];
+    char why[256] = { 0 };
     uint32_t kind;
     size_t got;
     bb_bytes request, blobs[3];
@@ -1261,7 +1261,7 @@ static char long_key_text[1300];
  * steps over it to find `name` (were it read as malformed, `name` would be missed), and refuses it
  * as an extra member wherever it sits. */
 static void a_key_longer_than_any_name_is_an_extra_member(void) {
-    char why[256];
+    char why[256] = { 0 };
     uint32_t kind;
     size_t n;
     const void *inst;
@@ -1341,7 +1341,7 @@ static size_t many_names_text(size_t count, size_t again, int escaped) {
 
 static void a_name_given_twice_among_many_is_refused(void) {
     static const size_t again[] = { 0, 1, 7, 100, 333, 598 };
-    char why[256];
+    char why[256] = { 0 };
     size_t k;
     many_names_text(599, 599, 0);
     CHECK(validate(many_names, why, sizeof why), "599 distinct names validate: %s", why);
@@ -1386,7 +1386,7 @@ static void reference_refusals_keep_their_order(void) {
           "c secret reference names settings.name once (fail-closed)" },
         { "{\"x\": {\"name\": \"db\"}}", "missing or non-string `name` in secret reference settings" },
     };
-    char why[256];
+    char why[256] = { 0 };
     uint32_t kind;
     size_t k;
     const void *inst = open_instance("{\"values\": {\"db\": \"s3cr3t\"}}");
@@ -1433,7 +1433,7 @@ static void escaped_names_at_and_beyond_the_cap(void) {
         { "\\u20ac", "\xE2\x82\xAC", 341, "\\u00e9", "\xC3\xA9" }, /* 1025: the cap splits the last */
     };
     static char settings[4096], reference[4096];
-    char why[256];
+    char why[256] = { 0 };
     uint32_t kind;
     size_t k;
     const void *small = open_instance("{\"values\": {\"db\": \"x\"}}");
@@ -1478,7 +1478,7 @@ static void a_full_instance_finds_every_name_and_no_other(void) {
     static const size_t counts[] = { 256, 512, 599 };
     static const char *const absent[] = { "{\"name\":\"n9999\"}", "{\"name\":\"absent\"}",
                                           "{\"name\":\"n\"}" };
-    char why[256], reference[64];
+    char why[256] = { 0 }, reference[64];
     uint32_t kind;
     size_t c, k;
     for (c = 0; c < sizeof counts / sizeof counts[0]; c++) {
@@ -1509,7 +1509,7 @@ static void a_full_instance_finds_every_name_and_no_other(void) {
 static void describe_with_a_refusing_grow_fails_whole(void) {
     bb_raw_out o = t_out(BB_RAW_OUT_MIN);
     uint32_t status = 0, code = 0;
-    char why[256];
+    char why[256] = { 0 };
     bb_status s;
     T_SEEN.grows = 0;
     T_SEEN.grow_cap = 512;
@@ -1531,7 +1531,7 @@ static void an_open_out_of_memory_fails_internal(void) {
     static const char oom_settings[] = "{\"values\": {\"db\": \"pw\"}}";
     bb_raw_out o = t_out(BB_RAW_OUT_MIN);
     uint32_t status = 0, code = 0;
-    char why[256];
+    char why[256] = { 0 };
     size_t allocs_before = plugin_alloc_calls;
     bb_status s;
     plugin_alloc_fail_next = 1;
