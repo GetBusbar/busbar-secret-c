@@ -190,15 +190,15 @@ static void serves_bytes(const void *inst, const char *reference, const uint8_t 
 
 /* The instance's kept settings (the plugin source is this translation unit, so its struct is in reach). */
 static uint8_t *kept(const void *inst, size_t *len) {
-    struct instance *s = (struct instance *)(uintptr_t)inst;
+    const struct instance *s = inst;
     *len = s->settings_len;
-    return (uint8_t *)(s->offsets + s->slot_count);
+    return (uint8_t *)(uintptr_t)instance_settings(s);
 }
 
 static int held_copies(const void *inst, const char *needle) {
     const struct instance *s = (const struct instance *)(uintptr_t)inst;
     const uint8_t *mem = (const uint8_t *)s;
-    size_t len = sizeof *s + s->slot_count * sizeof *s->offsets + s->settings_len;
+    size_t len = instance_size(s->slot_count, s->settings_len);
     size_t n = strlen(needle), k;
     int copies = 0;
     for (k = 0; k + n <= len; k++) {
@@ -656,6 +656,33 @@ static void resolve_refuses_empty_material_in_the_shared_words(void) {
               strcmp(why, "the material is EMPTY; a secret must be non-empty (fail-closed)") == 0,
           "an empty material: kind=%u '%s'", kind, why);
     close_instance(inst);
+}
+
+static void resolve_rejects_a_changed_decoded_length(void) {
+    static const char plain[] = "{\"values\":{\"db\":\"longer\"}}";
+    static const char escaped[] = "{\"values\":{\"db\":\"\\u0041\"}}";
+    const char *settings[] = { plain, escaped };
+    size_t k;
+    for (k = 0; k < 2; k++) {
+        const void *inst = open_instance(settings[k]);
+        char why[256] = { 0 };
+        uint32_t kind;
+        size_t len;
+        uint8_t *mem;
+        CHECK(inst != 0, "opens for a changed decoded length");
+        if (inst == 0) {
+            continue;
+        }
+        mem = kept(inst, &len);
+        CHECK(len == strlen(settings[1 - k]), "replacement fits the kept settings");
+        if (len == strlen(settings[1 - k])) {
+            memcpy(mem, settings[1 - k], len);
+            CHECK(resolve(inst, "{\"name\":\"db\"}", &kind, why, sizeof why) == T_FAILED &&
+                      kind == KIND_INTERNAL,
+                  "a changed decoded length fails without serving a value: %u '%s'", kind, why);
+        }
+        close_instance(inst);
+    }
 }
 
 static void prefix_and_escaped_names_resolve_their_own_material(void) {
@@ -1314,8 +1341,8 @@ static void the_instance_keeps_exactly_its_settings(void) {
     }
     /* Two names take a four-slot index (the smallest power of two over names + names / 2). */
     allocated = allocated_for(inst);
-    CHECK(allocated == sizeof(struct instance) + 4 * sizeof(uint16_t) + strlen(long_settings),
-          "the instance is its head, a four-slot index and its settings: %zu bytes", allocated);
+    CHECK(allocated == sizeof(struct instance) + 4 * 2 * sizeof(uint16_t) + strlen(long_settings),
+          "the instance holds four offsets, four decoded lengths and its settings: %zu bytes", allocated);
     mem = kept(inst, &len);
     CHECK(len == strlen(long_settings) && memcmp(mem, long_settings, len) == 0,
           "the instance holds its settings byte for byte");
@@ -1567,6 +1594,7 @@ int main(void) {
     instance_settings_use_the_shared_grammar();
     reference_refusals_use_the_vault_grammar();
     resolve_refuses_empty_material_in_the_shared_words();
+    resolve_rejects_a_changed_decoded_length();
     prefix_and_escaped_names_resolve_their_own_material();
     names_at_and_beyond_the_existing_cap();
     settings_at_the_existing_cap_and_diagnostic_boundaries();
