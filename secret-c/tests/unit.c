@@ -21,10 +21,23 @@
 #include "busbar_plugin.h"
 #include <stdlib.h>
 
+/* The plugin's allocations: counted, the last one's block and size kept (so a close wipe is held to the
+ * size open allocated, not to the wipe's own arithmetic), and the next one failed on request. */
 static size_t plugin_alloc_calls;
+static int plugin_alloc_fail_next;
+static const void *plugin_last_alloc;
+static size_t plugin_last_alloc_size;
 static void *unit_plugin_malloc(size_t n) {
+    void *p;
     plugin_alloc_calls++;
-    return malloc(n);
+    if (plugin_alloc_fail_next) {
+        plugin_alloc_fail_next = 0;
+        return 0;
+    }
+    p = malloc(n);
+    plugin_last_alloc = p;
+    plugin_last_alloc_size = n;
+    return p;
 }
 
 /* One translation unit with the plugin source, in unit mode. */
@@ -196,6 +209,23 @@ static int held_copies(const void *inst, const char *needle) {
     return copies;
 }
 
+/* The size open allocated for this instance, which must be the plugin's last allocation. */
+static size_t allocated_for(const void *inst) {
+    int last = inst != 0 && inst == plugin_last_alloc;
+    CHECK(last, "the instance is the plugin's last allocation");
+    return last ? plugin_last_alloc_size : 0;
+}
+
+/* close, holding the wipe to every byte open allocated: a shorter wipe frees kept bytes unwiped. */
+static void close_wiped(const void *inst, size_t allocated, const char *what) {
+    last_close_wiped = -1;
+    last_close_wiped_len = 0;
+    close_instance(inst);
+    CHECK(last_close_wiped == 1 && allocated != 0 && last_close_wiped_len == allocated,
+          "%s: close zeroes all %zu allocated bytes before the free: wiped %d over %zu bytes", what,
+          allocated, last_close_wiped, last_close_wiped_len);
+}
+
 static void refused_settings_everywhere(const char *settings, const char *expected) {
     char why[256];
     CHECK(!validate(settings, why, sizeof why) && strcmp(why, expected) == 0,
@@ -212,9 +242,10 @@ static void refused_settings_everywhere(const char *settings, const char *expect
 static void a_resolve_leaves_no_copy_behind(void) {
     const void *inst = open_instance("{\"values\": {\"db\": \"" CANARY "\"}}");
     const void *esc;
-    size_t allocs_before;
+    size_t allocs_before, allocated;
     CHECK(inst != 0, "opens");
     if (inst != 0) {
+        allocated = allocated_for(inst);
         CHECK(held_copies(inst, CANARY) == 1, "the instance holds the value once: %d",
               held_copies(inst, CANARY));
         allocs_before = plugin_alloc_calls;
@@ -223,13 +254,13 @@ static void a_resolve_leaves_no_copy_behind(void) {
               "resolve allocated %zu heap blocks", plugin_alloc_calls - allocs_before);
         CHECK(held_copies(inst, CANARY) == 1, "resolve left a copy in the plugin: %d copies",
               held_copies(inst, CANARY));
-        close_instance(inst);
-        CHECK(last_close_wiped == 1, "close wiped the settings before freeing them");
+        close_wiped(inst, allocated, "plain settings");
     }
 
     esc = open_instance("{\"values\": {\"db\": \"" ESCAPED_CANARY "\"}}");
     CHECK(esc != 0, "escaped canary opens");
     if (esc != 0) {
+        allocated = allocated_for(esc);
         CHECK(held_copies(esc, CANARY) == 0, "escaped settings hold no decoded canary: %d",
               held_copies(esc, CANARY));
         allocs_before = plugin_alloc_calls;
@@ -238,8 +269,7 @@ static void a_resolve_leaves_no_copy_behind(void) {
               "escaped resolve allocated %zu heap blocks", plugin_alloc_calls - allocs_before);
         CHECK(held_copies(esc, CANARY) == 0, "escaped resolve retained decoded canary: %d copies",
               held_copies(esc, CANARY));
-        close_instance(esc);
-        CHECK(last_close_wiped == 1, "close wiped escaped settings before freeing them");
+        close_wiped(esc, allocated, "escaped settings");
     }
 }
 
@@ -1270,7 +1300,7 @@ static void the_plain_byte_table_is_printable_ascii_but_quote_and_backslash(void
 /* The instance keeps exactly its settings, as given, and close wipes every byte of them. */
 static void the_instance_keeps_exactly_its_settings(void) {
     static char long_settings[6000];
-    size_t len, n;
+    size_t len, n, allocated;
     const uint8_t *mem;
     const void *inst;
     n = (size_t)snprintf(long_settings, sizeof long_settings, "{\"values\": {\"db\": \"");
@@ -1282,11 +1312,14 @@ static void the_instance_keeps_exactly_its_settings(void) {
     if (inst == 0) {
         return;
     }
+    /* Two names take a four-slot index (the smallest power of two over names + names / 2). */
+    allocated = allocated_for(inst);
+    CHECK(allocated == sizeof(struct instance) + 4 * sizeof(uint16_t) + strlen(long_settings),
+          "the instance is its head, a four-slot index and its settings: %zu bytes", allocated);
     mem = kept(inst, &len);
     CHECK(len == strlen(long_settings) && memcmp(mem, long_settings, len) == 0,
           "the instance holds its settings byte for byte");
-    close_instance(inst);
-    CHECK(last_close_wiped == 1, "close: every kept byte is zero before the free");
+    close_wiped(inst, allocated, "long settings");
 }
 
 static char many_names[8300];
@@ -1492,6 +1525,33 @@ static void describe_with_a_refusing_grow_fails_whole(void) {
     t_free(&o);
 }
 
+/* A real open whose instance allocation fails is FAILED INTERNAL, 'open: out of memory': exactly one FAIL
+ * and no INSTANCE. A DRY_RUN open allocates nothing, so a pending failure leaves it untouched. */
+static void an_open_out_of_memory_fails_internal(void) {
+    static const char oom_settings[] = "{\"values\": {\"db\": \"pw\"}}";
+    bb_raw_out o = t_out(BB_RAW_OUT_MIN);
+    uint32_t status = 0, code = 0;
+    char why[256];
+    size_t allocs_before = plugin_alloc_calls;
+    bb_status s;
+    plugin_alloc_fail_next = 1;
+    s = t_open(plugin(), t_bytes(oom_settings), BB_OPEN_DRY_RUN, &o);
+    CHECK(s == BB_OK && o.len == 0 && plugin_alloc_calls == allocs_before && plugin_alloc_fail_next == 1,
+          "a DRY_RUN open allocates nothing: status %u, %zu allocations", (unsigned)s,
+          plugin_alloc_calls - allocs_before);
+    t_free(&o);
+    o = t_out(BB_RAW_OUT_MIN);
+    s = t_open(plugin(), t_bytes(oom_settings), 0, &o);
+    CHECK(plugin_alloc_calls == allocs_before + 1 && plugin_alloc_fail_next == 0,
+          "a real open asks for exactly one allocation: %zu", plugin_alloc_calls - allocs_before);
+    CHECK(s == BB_FAILED && t_fail(&o, &status, &code, why, sizeof why) && status == BB_FAILED &&
+              code == BB_F_INTERNAL && strcmp(why, "open: out of memory") == 0,
+          "an open out of memory is one FAIL, FAILED INTERNAL, and no INSTANCE: status %u code %u '%s'",
+          (unsigned)s, (unsigned)code, why);
+    plugin_alloc_fail_next = 0;
+    t_free(&o);
+}
+
 int main(void) {
     a_resolve_leaves_no_copy_behind();
     a_value_over_the_first_buffer_grows_the_answer();
@@ -1533,6 +1593,7 @@ int main(void) {
     escaped_names_at_and_beyond_the_cap();
     a_full_instance_finds_every_name_and_no_other();
     describe_with_a_refusing_grow_fails_whole();
+    an_open_out_of_memory_fails_internal();
     CHECK(T_SEEN.crypto_calls == 0 && T_SEEN.admits == 0 && T_SEEN.logs == 0,
           "the plugin calls no crypto, no kind service and no log: crypto %d service %d logs %d",
           T_SEEN.crypto_calls, T_SEEN.admits, T_SEEN.logs);
