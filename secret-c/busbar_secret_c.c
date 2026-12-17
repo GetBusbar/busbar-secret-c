@@ -596,20 +596,6 @@ static int one_object(const uint8_t *ptr, size_t len, size_t *names) {
     return c.p == c.end;
 }
 
-/* Find the closing quote of a stored material after open validated its JSON. */
-static int skip_string(struct cursor *c) {
-    const uint8_t *p, *quote, *b;
-    for (p = c->p + 1; (quote = memchr(p, '"', (size_t)(c->end - p))) != 0; p = quote + 1) {
-        for (b = quote; b > p && b[-1] == '\\'; b--) {
-        }
-        if (((quote - b) & 1) == 0) {
-            c->p = quote + 1;
-            return 1;
-        }
-    }
-    return 0;
-}
-
 /* A key with an escape or a non-ASCII byte is decoded into a buffer and compared; kept out of
  * key_is() so the plain-key path does not reserve the buffer's 1 KiB of stack. */
 __attribute__((noinline)) static int key_is_decoded(struct cursor *c, const uint8_t *want,
@@ -908,7 +894,7 @@ static size_t last_close_wiped_len;
 #endif
 
 static void wipe_and_free(struct instance *s) {
-    size_t n = sizeof *s + s->slot_count * sizeof *s->offsets + s->settings_len;
+    size_t n = instance_size(s->slot_count, s->settings_len);
     zero((volatile uint8_t *)s, n);
 #ifdef BUSBAR_CPLUGIN_UNIT_MODE
     {
@@ -929,7 +915,7 @@ static void wipe_and_free(struct instance *s) {
  * settings. A call without either is a host defect: FAULT, nothing written. */
 static bb_status sc_open(const void *inst, const bb_host *h, const bb_call *call, bb_raw_out *out) {
     struct instance *s;
-    uint16_t offsets[MAX_SLOTS];
+    uint16_t offsets[MAX_SLOTS], lengths[MAX_SLOTS];
     size_t slot_count, index_bytes;
     bb_instance_rec rec;
     bb_bytes config;
@@ -940,7 +926,7 @@ static bb_status sc_open(const void *inst, const bb_host *h, const bb_call *call
         return BB_FAULT;
     }
     config = bb_call_blob(call, 0);
-    why = settings_refusal(config.ptr, config.len, offsets, &slot_count);
+    why = settings_refusal(config.ptr, config.len, offsets, lengths, &slot_count);
     if (why != 0) {
         return bb_fail(h, out, BB_REFUSED, BB_R_CONFIG, why);
     }
@@ -948,14 +934,15 @@ static bb_status sc_open(const void *inst, const bb_host *h, const bb_call *call
         return BB_OK;
     }
     index_bytes = slot_count * sizeof *offsets;
-    s = malloc(sizeof *s + index_bytes + config.len);
+    s = malloc(instance_size(slot_count, config.len));
     if (s == 0) {
         return bb_fail(h, out, BB_FAILED, BB_F_INTERNAL, "open: out of memory");
     }
     s->settings_len = (uint16_t)config.len;
     s->slot_count = (uint16_t)slot_count;
     memcpy(s->offsets, offsets, index_bytes);
-    memcpy(s->offsets + slot_count, config.ptr, config.len);
+    memcpy(s->offsets + slot_count, lengths, index_bytes);
+    memcpy(s->offsets + 2 * slot_count, config.ptr, config.len);
     rec.inst = (uint64_t)(uintptr_t)s;
     if (!bb_put(h, out, BB_TAG_INSTANCE, &rec, (uint32_t)sizeof rec)) {
         wipe_and_free(s);
@@ -1007,10 +994,9 @@ static bb_status sc_resolve(const void *inst, const bb_host *h, const bb_call *c
     uint8_t *body;
     const uint8_t *settings;
     size_t slot;
-    size_t name_len = 0, len = 0, got = 0;
-    int escaped;
+    size_t name_len = 0, len, got;
     const char *why;
-    struct cursor c, probe;
+    struct cursor c;
     bb_bytes reference;
     if (s == 0 || call == 0 || call->blobs.len < 1) {
         return BB_FAULT;
@@ -1030,7 +1016,7 @@ static bb_status sc_resolve(const void *inst, const bb_host *h, const bb_call *c
         return not_found(h, out, NO_SUCH_NAME);
     }
 
-    settings = (const uint8_t *)(s->offsets + s->slot_count);
+    settings = instance_settings(s);
     c.end = settings + s->settings_len;
     slot = name_slot(&c, settings, s->offsets, s->slot_count, name, name_len);
     if (s->offsets[slot] == 0) {
@@ -1039,28 +1025,18 @@ static bb_status sc_resolve(const void *inst, const bb_host *h, const bb_call *c
     ws(&c);
     c.p++; /* the colon in the validated settings */
     ws(&c);
-    probe = c;
-    if (c.p >= c.end || *c.p != '"' || !skip_string(&probe)) {
-        return internal(h, out, "resolve: the kept settings hold a malformed value");
-    }
-    /* A material written with no backslash is its own decoding (open judged it well-formed): it is
-     * measured by its quotes and copied. One with an escape is counted, then decoded, by string(). */
-    len = (size_t)(probe.p - c.p) - 2;
-    escaped = memchr(c.p + 1, '\\', len) != 0;
-    probe = c;
-    if (escaped && !string(&probe, 0, 0, &len)) {
-        return internal(h, out, "resolve: the kept settings hold a malformed value");
-    }
-    if (len == 0) {
-        return invalid(h, out, "the material is EMPTY; a secret must be non-empty (fail-closed)");
-    }
+    len = s->offsets[s->slot_count + slot];
     body = reserve_record(h, out, BB_TAG_SECRET_VALUE, len);
     if (body == 0) {
         return internal(h, out, "resolve: the value does not fit the answer");
     }
-    if (!escaped) {
-        memcpy(body, c.p + 1, len);
-    } else if (!string(&c, body, len, &got) || got != len) {
+    if (!string(&c, body, len, &got)) {
+        return internal(h, out, "resolve: the kept settings hold a malformed value");
+    }
+    if (got == 0) {
+        return invalid(h, out, "the material is EMPTY; a secret must be non-empty (fail-closed)");
+    }
+    if (got != len) {
         /* bb_fail zeroes the record written so far, with the rest of the answer. */
         return internal(h, out, "resolve: the material did not decode into the answer");
     }
