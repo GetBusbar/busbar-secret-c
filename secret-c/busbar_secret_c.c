@@ -70,6 +70,14 @@
  * id is zero and the stamp says STAMP_LOCAL_BUILD (1). */
 #ifdef BB_BUILD_ID_BYTES
 _Static_assert(sizeof((unsigned char[]){ BB_BUILD_ID_BYTES }) == 32, "BB_BUILD_ID_BYTES names 32 bytes");
+/* A release id of all zeros would be read as a local build: refuse it at compile time. */
+#define BUILD_ID_OR(...) BUILD_ID_OR_(__VA_ARGS__)
+#define BUILD_ID_OR_(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17,   \
+                     a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31)              \
+    ((a0) | (a1) | (a2) | (a3) | (a4) | (a5) | (a6) | (a7) | (a8) | (a9) | (a10) | (a11) | (a12) |      \
+     (a13) | (a14) | (a15) | (a16) | (a17) | (a18) | (a19) | (a20) | (a21) | (a22) | (a23) | (a24) |   \
+     (a25) | (a26) | (a27) | (a28) | (a29) | (a30) | (a31))
+_Static_assert((BUILD_ID_OR(BB_BUILD_ID_BYTES) & 0xFF) != 0, "BB_BUILD_ID_BYTES is not all zero");
 #define STAMP_FLAGS 0u
 #define STAMP_BUILD_ID { BB_BUILD_ID_BYTES }
 #else
@@ -165,12 +173,21 @@ static const uint8_t REFERENCE_SCHEMA[] =
     "}\n"
     ;
 
-/* The immutable instance holds the name offsets followed by one copy of the settings. */
+/* The immutable instance holds slot_count name offsets, then each slot's decoded value length, then one
+ * copy of the settings. */
 struct instance {
     uint16_t settings_len;
     uint16_t slot_count;
     uint16_t offsets[];
 };
+
+static size_t instance_size(size_t slot_count, size_t settings_len) {
+    return sizeof(struct instance) + 2 * slot_count * sizeof(uint16_t) + settings_len;
+}
+
+static const uint8_t *instance_settings(const struct instance *s) {
+    return (const uint8_t *)(s->offsets + 2 * (size_t)s->slot_count);
+}
 
 _Static_assert(SETTINGS_CAP <= UINT16_MAX, "every settings offset fits");
 
@@ -579,20 +596,6 @@ static int one_object(const uint8_t *ptr, size_t len, size_t *names) {
     return c.p == c.end;
 }
 
-/* Find the closing quote of a stored material after open validated its JSON. */
-static int skip_string(struct cursor *c) {
-    const uint8_t *p, *quote, *b;
-    for (p = c->p + 1; (quote = memchr(p, '"', (size_t)(c->end - p))) != 0; p = quote + 1) {
-        for (b = quote; b > p && b[-1] == '\\'; b--) {
-        }
-        if (((quote - b) & 1) == 0) {
-            c->p = quote + 1;
-            return 1;
-        }
-    }
-    return 0;
-}
-
 /* A key with an escape or a non-ASCII byte is decoded into a buffer and compared; kept out of
  * key_is() so the plain-key path does not reserve the buffer's 1 KiB of stack. */
 __attribute__((noinline)) static int key_is_decoded(struct cursor *c, const uint8_t *want,
@@ -677,7 +680,7 @@ static size_t name_slot(struct cursor *key, const uint8_t *settings, const uint1
 }
 
 static const char *values_refusal(struct cursor *c, const uint8_t *settings, uint16_t *offsets,
-                                  size_t slot_count) {
+                                  uint16_t *lengths, size_t slot_count) {
     c->p++;
     ws(c);
     if (c->p < c->end && *c->p == '}') {
@@ -714,6 +717,7 @@ static const char *values_refusal(struct cursor *c, const uint8_t *settings, uin
         if (n > MATERIAL_CAP) {
             return VALUE_TOO_LARGE;
         }
+        lengths[slot] = (uint16_t)n; /* resolve reserves this much and decodes once */
         ws(c);
         if (c->p < c->end && *c->p == ',') {
             c->p++;
@@ -725,7 +729,7 @@ static const char *values_refusal(struct cursor *c, const uint8_t *settings, uin
 }
 
 static const char *settings_refusal(const uint8_t *ptr, size_t len, uint16_t *offsets,
-                                    size_t *slot_count) {
+                                    uint16_t *lengths, size_t *slot_count) {
     struct cursor c;
     size_t names = 0;
     int seen = 0;
@@ -745,6 +749,7 @@ static const char *settings_refusal(const uint8_t *ptr, size_t len, uint16_t *of
         *slot_count *= 2;
     }
     memset(offsets, 0, *slot_count * sizeof *offsets);
+    memset(lengths, 0, *slot_count * sizeof *lengths);
     c.p = ptr;
     c.end = ptr + len;
     ws(&c);
@@ -769,7 +774,7 @@ static const char *settings_refusal(const uint8_t *ptr, size_t len, uint16_t *of
         if (c.p >= c.end || *c.p != '{') {
             return NO_VALUES;
         }
-        why = values_refusal(&c, ptr, offsets, *slot_count);
+        why = values_refusal(&c, ptr, offsets, lengths, *slot_count);
         if (why != 0) {
             return why;
         }
@@ -889,7 +894,7 @@ static size_t last_close_wiped_len;
 #endif
 
 static void wipe_and_free(struct instance *s) {
-    size_t n = sizeof *s + s->slot_count * sizeof *s->offsets + s->settings_len;
+    size_t n = instance_size(s->slot_count, s->settings_len);
     zero((volatile uint8_t *)s, n);
 #ifdef BUSBAR_CPLUGIN_UNIT_MODE
     {
@@ -910,7 +915,7 @@ static void wipe_and_free(struct instance *s) {
  * settings. A call without either is a host defect: FAULT, nothing written. */
 static bb_status sc_open(const void *inst, const bb_host *h, const bb_call *call, bb_raw_out *out) {
     struct instance *s;
-    uint16_t offsets[MAX_SLOTS];
+    uint16_t offsets[MAX_SLOTS], lengths[MAX_SLOTS];
     size_t slot_count, index_bytes;
     bb_instance_rec rec;
     bb_bytes config;
@@ -921,7 +926,7 @@ static bb_status sc_open(const void *inst, const bb_host *h, const bb_call *call
         return BB_FAULT;
     }
     config = bb_call_blob(call, 0);
-    why = settings_refusal(config.ptr, config.len, offsets, &slot_count);
+    why = settings_refusal(config.ptr, config.len, offsets, lengths, &slot_count);
     if (why != 0) {
         return bb_fail(h, out, BB_REFUSED, BB_R_CONFIG, why);
     }
@@ -929,14 +934,15 @@ static bb_status sc_open(const void *inst, const bb_host *h, const bb_call *call
         return BB_OK;
     }
     index_bytes = slot_count * sizeof *offsets;
-    s = malloc(sizeof *s + index_bytes + config.len);
+    s = malloc(instance_size(slot_count, config.len));
     if (s == 0) {
         return bb_fail(h, out, BB_FAILED, BB_F_INTERNAL, "open: out of memory");
     }
     s->settings_len = (uint16_t)config.len;
     s->slot_count = (uint16_t)slot_count;
     memcpy(s->offsets, offsets, index_bytes);
-    memcpy(s->offsets + slot_count, config.ptr, config.len);
+    memcpy(s->offsets + slot_count, lengths, index_bytes);
+    memcpy(s->offsets + 2 * slot_count, config.ptr, config.len);
     rec.inst = (uint64_t)(uintptr_t)s;
     if (!bb_put(h, out, BB_TAG_INSTANCE, &rec, (uint32_t)sizeof rec)) {
         wipe_and_free(s);
@@ -988,10 +994,9 @@ static bb_status sc_resolve(const void *inst, const bb_host *h, const bb_call *c
     uint8_t *body;
     const uint8_t *settings;
     size_t slot;
-    size_t name_len = 0, len = 0, got = 0;
-    int escaped;
+    size_t name_len = 0, len, got;
     const char *why;
-    struct cursor c, probe;
+    struct cursor c;
     bb_bytes reference;
     if (s == 0 || call == 0 || call->blobs.len < 1) {
         return BB_FAULT;
@@ -1011,7 +1016,7 @@ static bb_status sc_resolve(const void *inst, const bb_host *h, const bb_call *c
         return not_found(h, out, NO_SUCH_NAME);
     }
 
-    settings = (const uint8_t *)(s->offsets + s->slot_count);
+    settings = instance_settings(s);
     c.end = settings + s->settings_len;
     slot = name_slot(&c, settings, s->offsets, s->slot_count, name, name_len);
     if (s->offsets[slot] == 0) {
@@ -1020,28 +1025,18 @@ static bb_status sc_resolve(const void *inst, const bb_host *h, const bb_call *c
     ws(&c);
     c.p++; /* the colon in the validated settings */
     ws(&c);
-    probe = c;
-    if (c.p >= c.end || *c.p != '"' || !skip_string(&probe)) {
-        return internal(h, out, "resolve: the kept settings hold a malformed value");
-    }
-    /* A material written with no backslash is its own decoding (open judged it well-formed): it is
-     * measured by its quotes and copied. One with an escape is counted, then decoded, by string(). */
-    len = (size_t)(probe.p - c.p) - 2;
-    escaped = memchr(c.p + 1, '\\', len) != 0;
-    probe = c;
-    if (escaped && !string(&probe, 0, 0, &len)) {
-        return internal(h, out, "resolve: the kept settings hold a malformed value");
-    }
-    if (len == 0) {
-        return invalid(h, out, "the material is EMPTY; a secret must be non-empty (fail-closed)");
-    }
+    len = s->offsets[s->slot_count + slot];
     body = reserve_record(h, out, BB_TAG_SECRET_VALUE, len);
     if (body == 0) {
         return internal(h, out, "resolve: the value does not fit the answer");
     }
-    if (!escaped) {
-        memcpy(body, c.p + 1, len);
-    } else if (!string(&c, body, len, &got) || got != len) {
+    if (!string(&c, body, len, &got)) {
+        return internal(h, out, "resolve: the kept settings hold a malformed value");
+    }
+    if (got == 0) {
+        return invalid(h, out, "the material is EMPTY; a secret must be non-empty (fail-closed)");
+    }
+    if (got != len) {
         /* bb_fail zeroes the record written so far, with the rest of the answer. */
         return internal(h, out, "resolve: the material did not decode into the answer");
     }
