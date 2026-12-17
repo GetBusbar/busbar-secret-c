@@ -125,14 +125,26 @@ static const char *const REFERENCES[] = {
 
 static size_t inputs;
 
-/* One reference against one instance: both placements answer alike, with an answer resolve may give. */
+/* One reference against one instance: both placements answer alike, with an answer resolve may give.
+ * Also parse the unpadded reference flush against the guard page so non-multiple-of-8 lengths have
+ * zero trailing pad bytes between reference + len and PROT_NONE. */
 static void resolve_both(const void *inst, const uint8_t *reference, size_t len, const char *what) {
     struct answer after, before;
+    uint8_t name_after[MATERIAL_CAP], name_before[MATERIAL_CAP];
+    size_t n_after = 0, n_before = 0;
+    const char *why_after, *why_before;
     resolve_at(inst, reference, len, 1, &after);
     resolve_at(inst, reference, len, 0, &before);
+    why_after = reference_name(flush(reference, len, 1), name_after, &n_after);
+    why_before = reference_name(flush(reference, len, 0), name_before, &n_before);
     inputs++;
     CHECK(!after.bad && !before.bad, "%s: resolve gave an answer it may not give (%zu bytes)", what, len);
     CHECK(memcmp(&after, &before, sizeof after) == 0, "%s: resolve answers differ by placement", what);
+    CHECK((why_after == 0) == (why_before == 0), "%s: unpadded reference_name differs by placement", what);
+    if (why_after == 0 && why_before == 0) {
+        CHECK(n_after == n_before && (n_after > sizeof name_after || memcmp(name_after, name_before, n_after) == 0),
+              "%s: unpadded reference_name decoded bytes differ by placement", what);
+    }
 }
 
 /* One settings text: DRY_RUN and open agree at both placements; what opens is resolved against. */
