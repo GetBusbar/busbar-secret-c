@@ -19,12 +19,21 @@
  */
 #define _POSIX_C_SOURCE 200809L
 #include "busbar_plugin.h"
+#include <stdlib.h>
+
+static size_t plugin_alloc_calls;
+static void *unit_plugin_malloc(size_t n) {
+    plugin_alloc_calls++;
+    return malloc(n);
+}
 
 /* One translation unit with the plugin source, in unit mode. */
 #ifndef BUSBAR_CPLUGIN_UNIT_MODE
 #define BUSBAR_CPLUGIN_UNIT_MODE
 #endif
+#define malloc(n) unit_plugin_malloc(n)
 #include "busbar_secret_c.c"
+#undef malloc
 #include "host.h"
 
 enum { T_OK, T_REFUSED, T_FAILED, T_FAULT, T_BAD_ANSWER };
@@ -174,8 +183,9 @@ static uint8_t *kept(const void *inst, size_t *len) {
 }
 
 static int held_copies(const void *inst, const char *needle) {
-    size_t len;
-    const uint8_t *mem = kept(inst, &len);
+    const struct instance *s = (const struct instance *)(uintptr_t)inst;
+    const uint8_t *mem = (const uint8_t *)s;
+    size_t len = sizeof *s + s->slot_count * sizeof *s->offsets + s->settings_len;
     size_t n = strlen(needle), k;
     int copies = 0;
     for (k = 0; k + n <= len; k++) {
@@ -195,21 +205,42 @@ static void refused_settings_everywhere(const char *settings, const char *expect
 }
 
 #define CANARY "ZEROIZE-CANARY-c-7f3e"
+#define ESCAPED_CANARY "\\u005aEROIZE-CANARY-c-7f3e"
 
-/* The value lands in the answer only: the instance keeps its one copy (the settings), and close wipes it. */
+/* The value lands in the answer only: resolve performs no heap allocations, leaves no decoded copy
+ * in the instance allocation, and close wipes the kept settings before freeing them. */
 static void a_resolve_leaves_no_copy_behind(void) {
     const void *inst = open_instance("{\"values\": {\"db\": \"" CANARY "\"}}");
+    const void *esc;
+    size_t allocs_before;
     CHECK(inst != 0, "opens");
-    if (inst == 0) {
-        return;
+    if (inst != 0) {
+        CHECK(held_copies(inst, CANARY) == 1, "the instance holds the value once: %d",
+              held_copies(inst, CANARY));
+        allocs_before = plugin_alloc_calls;
+        serves_bytes(inst, "{\"name\": \"db\"}", (const uint8_t *)CANARY, strlen(CANARY));
+        CHECK(plugin_alloc_calls == allocs_before,
+              "resolve allocated %zu heap blocks", plugin_alloc_calls - allocs_before);
+        CHECK(held_copies(inst, CANARY) == 1, "resolve left a copy in the plugin: %d copies",
+              held_copies(inst, CANARY));
+        close_instance(inst);
+        CHECK(last_close_wiped == 1, "close wiped the settings before freeing them");
     }
-    CHECK(held_copies(inst, CANARY) == 1, "the settings hold the value once: %d",
-          held_copies(inst, CANARY));
-    serves_bytes(inst, "{\"name\": \"db\"}", (const uint8_t *)CANARY, strlen(CANARY));
-    CHECK(held_copies(inst, CANARY) == 1, "resolve left a copy in the plugin: %d copies",
-          held_copies(inst, CANARY));
-    close_instance(inst);
-    CHECK(last_close_wiped == 1, "close wiped the settings before freeing them");
+
+    esc = open_instance("{\"values\": {\"db\": \"" ESCAPED_CANARY "\"}}");
+    CHECK(esc != 0, "escaped canary opens");
+    if (esc != 0) {
+        CHECK(held_copies(esc, CANARY) == 0, "escaped settings hold no decoded canary: %d",
+              held_copies(esc, CANARY));
+        allocs_before = plugin_alloc_calls;
+        serves_bytes(esc, "{\"name\": \"db\"}", (const uint8_t *)CANARY, strlen(CANARY));
+        CHECK(plugin_alloc_calls == allocs_before,
+              "escaped resolve allocated %zu heap blocks", plugin_alloc_calls - allocs_before);
+        CHECK(held_copies(esc, CANARY) == 0, "escaped resolve retained decoded canary: %d copies",
+              held_copies(esc, CANARY));
+        close_instance(esc);
+        CHECK(last_close_wiped == 1, "close wiped escaped settings before freeing them");
+    }
 }
 
 /* The value the grow cases serve: 1000 bytes, under MATERIAL_CAP. Its VALUE record is its head and the value

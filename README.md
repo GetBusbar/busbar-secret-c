@@ -171,8 +171,9 @@ Build against `busbar_plugin.h` from Busbar 1.6.0 (`crates/busbar-plugin-sdk/inc
 that `.busbar-ref` pins: a symbolic engine tag, not a branch or a commit hash, which CI resolves to
 one commit per pipeline). Supported builds are Linux (glibc)
 with GCC or Clang, and macOS with Clang, on x86_64 and aarch64. The stamp's target is chosen at
-compile time. The target guard also accepts x86_64 Windows with MSVC (`x86_64-windows-msvc`), but
-that toolchain is not qualified or tested. Any other target, musl included, fails to compile.
+compile time. The target guard also accepts x86_64 Windows with `clang-cl` (`x86_64-windows-msvc`;
+pure MSVC `cl.exe` is not supported), but that toolchain is not qualified or tested. Any other
+target, musl included, fails to compile.
 
 ```bash
 # BUSBAR_SDK_INCLUDE: path to crates/busbar-plugin-sdk/include in a Busbar checkout.
