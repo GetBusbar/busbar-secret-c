@@ -366,29 +366,40 @@ static void generated_settings_serve_what_they_hold(void) {
         put_space(&settings);
         put(&settings, "}", 1);
         put_space(&settings);
-        open_at(settings.bytes, settings.len, (int)(round & 1), 0, &a, &inst);
-        inputs++;
-        CHECK(inst != 0, "generated settings %zu open: '%s'", round, (const char *)a.bytes);
-        if (inst == 0) {
-            continue;
+        int side;
+        for (side = 0; side < 2; side++) {
+            inst = 0;
+            open_at(settings.bytes, settings.len, side, 0, &a, &inst);
+            inputs++;
+            CHECK(inst != 0, "generated settings %zu open (side %d): '%s'",
+                  round, side, (const char *)a.bytes);
+            if (inst == 0) {
+                continue;
+            }
+            for (k = 0; k < entries; k++) {
+                char lead[16];
+                int ref_side;
+                snprintf(lead, sizeof lead, "k%u_", (unsigned)k);
+                reference.len = 0;
+                put(&reference, "{\"name\":", 8);
+                put_string(&reference, 0, lead, name_chars[k], name_count[k]);
+                put(&reference, "}", 1);
+                for (ref_side = 0; ref_side < 2; ref_side++) {
+                    resolve_at(inst, reference.bytes, reference.len, ref_side, &a);
+                    CHECK(a.status == BB_OK && !a.bad && a.len == material[k].len &&
+                              memcmp(a.bytes, material[k].bytes, a.len) == 0,
+                          "generated settings %zu (side %d): name %zu of %zu (ref side %d) serves its own material (status %u, %zu bytes)",
+                          round, side, k, entries, ref_side, (unsigned)a.status, a.len);
+                }
+            }
+            for (k = 0; k < 2; k++) {
+                resolve_at(inst, (const uint8_t *)"{\"name\":\"k0\"}", 13, (int)k, &a);
+                CHECK(a.status == BB_REFUSED && a.code == BB_R_NOT_FOUND && !a.bad,
+                      "generated settings %zu (side %d): a name it does not hold is NOT_FOUND (ref side %zu)",
+                      round, side, k);
+            }
+            CHECK(busbar_plugin()->close(inst) == BB_OK, "close");
         }
-        for (k = 0; k < entries; k++) {
-            char lead[16];
-            snprintf(lead, sizeof lead, "k%u_", (unsigned)k);
-            reference.len = 0;
-            put(&reference, "{\"name\":", 8);
-            put_string(&reference, 0, lead, name_chars[k], name_count[k]);
-            put(&reference, "}", 1);
-            resolve_at(inst, reference.bytes, reference.len, (int)(k & 1), &a);
-            CHECK(a.status == BB_OK && !a.bad && a.len == material[k].len &&
-                      memcmp(a.bytes, material[k].bytes, a.len) == 0,
-                  "generated settings %zu: name %zu of %zu serves its own material (status %u, %zu bytes)",
-                  round, k, entries, (unsigned)a.status, a.len);
-        }
-        resolve_at(inst, (const uint8_t *)"{\"name\":\"k0\"}", 13, 1, &a);
-        CHECK(a.status == BB_REFUSED && a.code == BB_R_NOT_FOUND && !a.bad,
-              "generated settings %zu: a name it does not hold is NOT_FOUND", round);
-        CHECK(busbar_plugin()->close(inst) == BB_OK, "close");
     }
 }
 

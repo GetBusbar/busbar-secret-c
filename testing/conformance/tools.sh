@@ -168,17 +168,23 @@ try:
     with (root / ".lock").open("a") as namespace:
         fcntl.flock(namespace, fcntl.LOCK_EX)
         for entry in root.iterdir():
-            if re.fullmatch(r"run\.[A-Za-z0-9]{6}", entry.name) is None or entry.is_symlink() or not entry.is_dir():
+            if re.fullmatch(r"run\.[A-Za-z0-9]{6}", entry.name) is None:
                 continue
-            marker = entry / ".lease"
-            if marker.is_symlink() or not marker.is_file():
-                continue
-            with marker.open("r+") as lease:
-                try:
-                    fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
+            try:
+                if entry.is_symlink() or not entry.is_dir():
                     continue
-                shutil.rmtree(entry)
+                marker = entry / ".lease"
+                if marker.is_symlink() or not marker.is_file():
+                    continue
+                with marker.open("r+") as lease:
+                    try:
+                        fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        continue
+                    shutil.rmtree(entry)
+            except FileNotFoundError:
+                # An exiting scratch owner removed its directory after iterdir() listed it.
+                continue
 except OSError as error:
     print(f"tools.sh: cannot prune managed scratch: {error}", file=sys.stderr)
     sys.exit(1)
