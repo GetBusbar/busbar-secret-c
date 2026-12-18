@@ -31,14 +31,14 @@ static int validate_text(const char *text, size_t len) {
     return r;
 }
 
-/* The D_SCHEMA record of describe, copied into a fresh NUL-ended block (caller frees); NULL if absent. */
-static char *schema_text(size_t *len) {
+/* The D_SCHEMA or D_REF_SCHEMA record of describe, copied into a fresh NUL-ended block (caller frees); NULL if absent. */
+static char *record_text(uint16_t tag, size_t *len) {
     bb_raw_out o = t_out(BB_RAW_OUT_MIN);
     const uint8_t *body;
     uint32_t n;
     char *text = NULL;
     if (t_describe(busbar_plugin(), &o) == BB_OK &&
-        t_only(&o, BB_TAG_D_SCHEMA, &body, &n)) {
+        t_only(&o, tag, &body, &n)) {
         text = malloc((size_t)n + 1);
         if (text == NULL) {
             exit(2);
@@ -122,11 +122,16 @@ static int self_check(void) {
     };
     size_t k;
 
-    size_t schema_len = 0;
-    schema = schema_text(&schema_len);
+    size_t schema_len = 0, ref_schema_len = 0, names = 0;
+    char *ref_schema;
+    schema = record_text(BB_TAG_D_SCHEMA, &schema_len);
     if (schema == NULL || schema_len == 0) {
         fprintf(stderr, "FAIL schema: describe publishes no D_SCHEMA record\n");
         return 1;
+    }
+    if (!one_object((const uint8_t *)schema, schema_len, &names)) {
+        failures++;
+        fprintf(stderr, "FAIL schema: D_SCHEMA is not well-formed JSON\n");
     }
     expect_marker(schema, "\"$schema\": \"https://json-schema.org/draft/2020-12/schema\"");
     expect_marker(schema, "\"additionalProperties\": false");
@@ -135,6 +140,22 @@ static int self_check(void) {
     expect_marker(schema, "\"x-maxSettingsBytes\": 8192,");
     expect_marker(schema, "\"x-maxUtf8Bytes\": 1024,\n        \"writeOnly\": true\n");
     free(schema);
+
+    ref_schema = record_text(BB_TAG_SECRET_D_REF_SCHEMA, &ref_schema_len);
+    if (ref_schema == NULL || ref_schema_len == 0) {
+        fprintf(stderr, "FAIL schema: describe publishes no D_REF_SCHEMA record\n");
+        return 1;
+    }
+    if (!one_object((const uint8_t *)ref_schema, ref_schema_len, &names)) {
+        failures++;
+        fprintf(stderr, "FAIL schema: D_REF_SCHEMA is not well-formed JSON\n");
+    }
+    expect_marker(ref_schema, "\"$schema\": \"https://json-schema.org/draft/2020-12/schema\"");
+    expect_marker(ref_schema, "\"additionalProperties\": false");
+    expect_marker(ref_schema, "\"required\": [\n    \"name\"\n  ]");
+    expect_marker(ref_schema, "\"minLength\": 1");
+    expect_marker(ref_schema, "\"x-maxJsonDepth\": 32");
+    free(ref_schema);
 
     for (k = 0; k < sizeof cases_accepted / sizeof cases_accepted[0]; k++) {
         expect_str(cases_accepted[k], 1);
