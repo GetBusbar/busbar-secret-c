@@ -417,12 +417,25 @@ static int string_in(struct cursor *c, uint8_t *out, size_t cap, size_t *len, si
     return 0;
 }
 
+/* Resume at the first non-plain byte with n decoded bytes already counted and copied up to cap. */
+static int string_tail(struct cursor *c, uint8_t *out, size_t cap, size_t *len, size_t n) {
+    volatile struct string_scratch scratch = { 0 };
+    int r = string_in(c, out, cap, len, n, &scratch);
+    zero((volatile uint8_t *)&scratch, sizeof scratch);
+#ifdef BUSBAR_CPLUGIN_UNIT_MODE
+    record_cleared_scratch((const volatile uint8_t *)&scratch, sizeof scratch);
+#endif
+    if (out != 0 && (!r || *len > cap)) {
+        zero((volatile uint8_t *)out, cap);
+    }
+    return r;
+}
+
 /* Validate the entire string, report its decoded length, and copy at most cap bytes. Truncation shows
  * only as *len > cap: for a name that is compared or looked up, never for a value that is served. The
  * bytes of a failed or truncated copy are wiped. */
 static int string_prefix(struct cursor *c, uint8_t *out, size_t cap, size_t *len) {
     size_t n = 0;
-    int r;
     if (c->p >= c->end || *c->p != '"') {
         return 0;
     }
@@ -437,18 +450,7 @@ static int string_prefix(struct cursor *c, uint8_t *out, size_t cap, size_t *len
         }
         return 1;
     }
-    {
-        volatile struct string_scratch scratch = { 0 };
-        r = string_in(c, out, cap, len, n, &scratch);
-        zero((volatile uint8_t *)&scratch, sizeof scratch);
-#ifdef BUSBAR_CPLUGIN_UNIT_MODE
-        record_cleared_scratch((const volatile uint8_t *)&scratch, sizeof scratch);
-#endif
-    }
-    if (out != 0 && (!r || *len > cap)) {
-        zero((volatile uint8_t *)out, cap);
-    }
-    return r;
+    return string_tail(c, out, cap, len, n);
 }
 
 /* The strict copy: 0 for a malformed string and for one that does not fit cap (out wiped), so a value
@@ -599,31 +601,31 @@ static int one_object(const uint8_t *ptr, size_t len, size_t *names) {
 
 /* A key with an escape or a non-ASCII byte is decoded into a buffer and compared; kept out of
  * key_is() so the plain-key path does not reserve the buffer's 1 KiB of stack. */
-__attribute__((noinline)) static int key_is_decoded(struct cursor *c, const uint8_t *want,
-                                                    size_t want_len) {
+__attribute__((noinline)) static int key_is_decoded(struct cursor *c, size_t prefix,
+                                                    const uint8_t *want, size_t want_len) {
     uint8_t key[MATERIAL_CAP];
     size_t n;
-    if (!string_prefix(c, key, sizeof key, &n)) {
+    memcpy(key, c->p - prefix, prefix < sizeof key ? prefix : sizeof key);
+    if (!string_tail(c, key, sizeof key, &n, prefix)) {
         return -1;
     }
     return n <= sizeof key && n == want_len && memcmp(key, want, n) == 0;
 }
 
 static int key_is(struct cursor *c, const uint8_t *want, size_t want_len) {
-    struct cursor probe = *c;
     size_t n = 0;
     const uint8_t *from;
-    if (probe.p >= probe.end || *probe.p != '"') {
+    if (c->p >= c->end || *c->p != '"') {
         return -1;
     }
     /* A key of plain bytes is its own decoding: compare it in place, with no copy. */
-    probe.p++;
-    from = probe.p;
-    plain_run(&probe, 0, 0, &n);
-    if (probe.p >= probe.end || *probe.p != '"') {
-        return key_is_decoded(c, want, want_len);
+    c->p++;
+    from = c->p;
+    plain_run(c, 0, 0, &n);
+    if (c->p >= c->end || *c->p != '"') {
+        return key_is_decoded(c, n, want, want_len);
     }
-    c->p = probe.p + 1;
+    c->p++;
     return n == want_len && memcmp(from, want, n) == 0;
 }
 
