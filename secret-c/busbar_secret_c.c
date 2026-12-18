@@ -250,10 +250,11 @@ struct string_scratch {
 };
 
 #ifdef BUSBAR_CPLUGIN_UNIT_MODE
-static int decoding_scratch_cleared = 1;
+static int decoding_scratch_cleared = -1;
 
 static void record_cleared_scratch(const volatile uint8_t *bytes, size_t len) {
     size_t k;
+    decoding_scratch_cleared = 1;
     for (k = 0; k < len; k++) {
         if (bytes[k] != 0) {
             decoding_scratch_cleared = 0;
