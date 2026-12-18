@@ -1380,6 +1380,14 @@ static void a_key_longer_than_any_name_is_an_extra_member(void) {
     CHECK(resolve(inst, long_key_text, &kind, why, sizeof why) == T_REFUSED && kind == KIND_INVALID &&
               strcmp(why, NAMES_ONLY_TEXT) == 0,
           "a long extra key before `name` is refused as extra: %u '%s'", (unsigned)kind, why);
+    strcpy(long_key_text + n + 1100, "\\u006b\":\"db\",\"name\":\"db\"}");
+    CHECK(resolve(inst, long_key_text, &kind, why, sizeof why) == T_REFUSED && kind == KIND_INVALID &&
+              strcmp(why, NAMES_ONLY_TEXT) == 0,
+          "a long plain prefix followed by an escape is still an extra key: %u '%s'", kind, why);
+    strcpy(long_key_text + n + 1100, "\\u00zz\":\"db\",\"name\":\"db\"}");
+    CHECK(resolve(inst, long_key_text, &kind, why, sizeof why) == T_REFUSED && kind == KIND_INVALID &&
+              strcmp(why, BAD_REFERENCE_OBJECT_TEXT) == 0,
+          "a malformed escape after a long plain prefix is still checked: %u '%s'", kind, why);
     strcpy(long_key_text, "{\"name\":\"db\",\"");
     n = strlen(long_key_text);
     memset(long_key_text + n, 'k', 1100);
@@ -1528,6 +1536,8 @@ static void escaped_names_at_and_beyond_the_cap(void) {
         size_t units;
         const char *tail, *tail_raw;
     } cases[] = {
+        { "n", "n", 1022, "\\u00e9", "\xC3\xA9" },              /* long plain prefix */
+        { "n", "n", 1022, "\xC3\xA9", "\xC3\xA9" },
         { "\\u00e9", "\xC3\xA9", 512, "", "" },                 /* 1024 bytes */
         { "\\u20ac", "\xE2\x82\xAC", 341, "a", "a" },           /* 1024 bytes */
         { "\\u00e9", "\xC3\xA9", 512, "a", "a" },               /* 1025 bytes */

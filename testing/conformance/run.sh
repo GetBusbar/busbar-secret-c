@@ -10,7 +10,7 @@
 # busbar.conformance.verdict/1 file for publication by the native CI job:
 #
 #     bash testing/conformance/run.sh            # every suite in testing/conformance/suites.tsv
-#     bash testing/conformance/run.sh --selftest # the verdict judge bites on planted verdicts
+#     bash testing/conformance/run.sh --selftest # check the verdict judge and invocation receipt
 #
 # THE SUITE LIST is this repo's own `testing/conformance/suites.tsv` (not templated): one suite per
 # line, `<suite-id><TAB><command>`; `#` starts a comment. The id is busbar's registry id
@@ -91,6 +91,11 @@ def check(v):
         return "verdict.json is not an object"
     if v.get("suite") != suite:
         return f"verdict names suite {v.get('suite')!r}, filed under {suite!r}"
+    if suite == "kind-secret":
+        # Keep the release runner's platform and wipe details in the raw artifact only.
+        for field, kind in (("host_os", str), ("wipe_proved_elsewhere", bool), ("deferred", list)):
+            if field in v and not isinstance(v.pop(field), kind):
+                return f"invalid kind suite metadata: {field}"
     extra = set(v) - KEYS
     if extra:
         return f"verdict carries unknown fields {sorted(extra)}"
@@ -218,25 +223,27 @@ run_suite() {
 # Bind a completed generation to this invocation, its exact control inputs and verdict bytes.
 # The caller must separately require the job's actual successful result before importing it.
 invocation_receipt() {
-  python3 -I - "$1" "$W/invocation.json" "$OUT" "${2:-0}" "${3:-}" <<'PYINVOCATION'
+  python3 -I - "$1" "$W/invocation.json" "$OUT" "${2:-0}" "${3:-}" "$LIST" <<'PYINVOCATION'
 import datetime, hashlib, json, os, pathlib, subprocess, sys, uuid
-phase, journal, output, exit_code, rcs_path = sys.argv[1:]
+phase, journal, output, exit_code, rcs_path, manifest_path = sys.argv[1:]
 root = pathlib.Path.cwd()
 def now():
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 def inputs():
-    required = ("testing/conformance/run.sh", "testing/conformance/tools.sh", "testing/conformance/suites.tsv")
+    required = ("testing/conformance/run.sh", "testing/conformance/tools.sh",
+                manifest_path, "testing/conformance/cases.toml")
     optional = (".busbar-ref", "Cargo.toml", "Cargo.lock", "rust-toolchain", "rust-toolchain.toml")
     return {name: digest(root / name) for name in required + optional if name in required or (root / name).is_file()}
 def suite_rcs():
     out = {}
-    if rcs_path and pathlib.Path(rcs_path).is_file():
-        for line in pathlib.Path(rcs_path).read_text().splitlines():
-            if not line.strip():
-                continue
-            sid, rc_s = line.split("\t", 1)
+    with open(rcs_path) as stream:
+        for line in stream:
+            sid, rc_s = line.rstrip("\n").split("\t")
+            if (sid in out or not line.endswith("\n") or not rc_s.isascii()
+                    or not rc_s.isdigit() or int(rc_s) > 255):
+                raise ValueError(f"invalid or duplicate exit code for {sid!r}")
             out[sid] = int(rc_s)
     return out
 try:
@@ -250,15 +257,29 @@ try:
         head = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
         if record["inputs"] != inputs() or record["commit"] != head:
             raise ValueError("source or conformance inputs changed during the invocation")
+        manifest = (root / manifest_path).read_text()
+        declared = {line.split("\t", 1)[0] for line in manifest.splitlines()
+                    if line.strip() and not line.lstrip().startswith("#")}
+        codes = suite_rcs()
         verdicts = pathlib.Path(output) / "verdicts"
+        paths = sorted(verdicts.glob("*.json"))
+        if not declared or declared != codes.keys() or declared != {p.stem for p in paths}:
+            raise ValueError("declared suites, exit codes and verdicts do not match")
+        hashes = {}
+        for path in paths:
+            payload = path.read_bytes()
+            verdict = json.loads(payload)
+            if not isinstance(verdict, dict) or verdict.get("suite") != path.stem:
+                raise ValueError(f"wrong suite in {path.name}")
+            if verdict.get("status") == "pass" and codes[path.stem] != 0:
+                raise ValueError(f"passing verdict with nonzero exit code for {path.stem}")
+            hashes[path.name] = hashlib.sha256(payload).hexdigest()
         record.update(
             exit_code=int(exit_code),
             finished_at=now(),
-            verdicts={p.name: digest(p) for p in sorted(verdicts.glob("*.json"))},
-            suite_exit_codes=suite_rcs(),
+            verdicts=hashes,
+            suite_exit_codes=codes,
         )
-        if not record["verdicts"]:
-            raise ValueError("no verdicts to publish")
         temporary = pathlib.Path(output) / ".invocation.json"
         temporary.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
         os.replace(temporary, pathlib.Path(output) / "invocation.json")
@@ -301,6 +322,24 @@ selftest() (
   else
     echo "selftest FAILED: the stamp"; ok=1
   fi
+  # Exercise a suite manifest and the release runner's verdict shape without loading a plugin.
+  local W="$t" OUT="$t/published" codes="$t/suite_rcs.tsv" LIST="$t/suites.tsv"
+  CONF_HEAD="$(git -C "$here" rev-parse HEAD)" || return 1
+  mkdir -p "$OUT/verdicts" || return 1
+  printf 'kind-secret\ttrue\n' > "$LIST" || return 1
+  printf '%s\n' '{"suite":"kind-secret","status":"pass","armed":true,"host_os":"linux","wipe_proved_elsewhere":false,"deferred":[]}' > "$t/v.json" || return 1
+  judge "$t/v.json" kind-secret 0 "$OUT/verdicts/kind-secret.json" >/dev/null || return 1
+  invocation_receipt start || return 1
+  printf 'kind-secret\t0\n' > "$codes" || return 1
+  invocation_receipt finish 0 "$codes" || return 1
+  rm -f "$OUT/invocation.json" || return 1
+  local rows
+  for rows in '' $'kind-secret\t0\nkind-secret\t0\n' $'other\t0\n'; do
+    printf '%s' "$rows" > "$codes" || return 1
+    if invocation_receipt finish 0 "$codes" 2>/dev/null || [ -e "$OUT/invocation.json" ]; then
+      echo "selftest FAILED: incomplete or inconsistent receipt published"; ok=1
+    fi
+  done
   return "$ok"
 )
 
@@ -378,8 +417,9 @@ export CONF_HEAD="${MODERNCI_COMMIT:-$actual_head}"
 [ "$CONF_HEAD" = "$actual_head" ] || { say "the checkout is $actual_head, expected $CONF_HEAD"; exit 2; }
 # busbar itself carries no .busbar-ref: its core suites judge this checkout, so the pin is HEAD.
 if [ -f .busbar-ref ]; then
-  sdk_pin="$(awk '{print $1; exit}' .busbar-ref)"
-  [[ "$sdk_pin" =~ ^[0-9a-f]{40}$ ]] || { say ".busbar-ref field 1 is not a full sha: '$sdk_pin'"; exit 2; }
+  sdk_pin="$(awk '{print $1; exit}' .busbar-ref)" || exit 2
+  [[ "$sdk_pin" = engine-green || "$sdk_pin" =~ ^[0-9a-f]{40}$ ]] \
+    || { say "expected engine-green or a resolved SDK revision in .busbar-ref"; exit 2; }
   pin="${BUSBAR_ADMISSION_CORE_REVISION:-}"
   [[ "$pin" =~ ^[0-9a-f]{40}$ ]] || { say "BUSBAR_ADMISSION_CORE_REVISION must select the exact assembled host; .busbar-ref selects only its SDK"; exit 2; }
 else
@@ -430,6 +470,20 @@ else
   || { say "busbar $pin could not be fetched"; exit 2; }
 fi
 if [ -f .busbar-ref ]; then
+  if [ "$sdk_pin" = engine-green ]; then
+    # CI freezes the tag once per pipeline. A supplied checkout may also carry the tag.
+    sdk_pin="${ENGINE_SHA:-}"
+    if [ -z "$sdk_pin" ]; then
+      sdk_pin="$(git -C "$BUSBAR_CHECKOUT" rev-parse --verify -q 'refs/tags/engine-green^{commit}')" || \
+        sdk_pin="$(run_bounded "$FETCH_TIMEOUT" "SDK tag lookup" git ls-remote --exit-code --tags \
+          https://github.com/GetBusbar/busbar.git refs/tags/engine-green 'refs/tags/engine-green^{}' |
+          awk '$2 == "refs/tags/engine-green" { tag=$1 }
+               $2 == "refs/tags/engine-green^{}" { peeled=$1 }
+               END { print (peeled != "" ? peeled : tag) }')" \
+        || { say "engine-green could not be resolved"; exit 2; }
+    fi
+    [[ "$sdk_pin" =~ ^[0-9a-f]{40}$ ]] || { say "invalid engine-green SDK revision"; exit 2; }
+  fi
   python3 -I - "$BUSBAR_CHECKOUT/scripts/ci-product-pins.json" "$sdk_pin" <<'PYSDK' || exit 2
 import json, sys
 with open(sys.argv[1]) as stream:
@@ -445,7 +499,7 @@ invocation_receipt start || exit 2
 . testing/conformance/tools.sh "${tools[@]}" || { say "the pinned tools could not be provisioned"; exit 2; }
 
 fail=0; n=0
-: > "$W/suite_rcs.tsv"
+: > "$W/suite_rcs.tsv" || { say "cannot create the suite exit-code journal"; exit 2; }
 while IFS=$'\t' read -r id cmd || [ -n "$id" ]; do
   # Blank and comment lines, leading whitespace included, as the emptiness and duplicate checks skip them.
   case "${id#"${id%%[![:space:]]*}"}" in ''|\#*) continue ;; esac
@@ -455,7 +509,8 @@ while IFS=$'\t' read -r id cmd || [ -n "$id" ]; do
   say "=== $id: $cmd"
   start=$(date +%s); rc=0
   ( export CONFORMANCE_SUITE="$id" CONFORMANCE_OUT="$dir"; run_suite "$cmd" ) || rc=$?
-  printf '%s\t%s\n' "$id" "$rc" >> "$W/suite_rcs.tsv"
+  printf '%s\t%s\n' "$id" "$rc" >> "$W/suite_rcs.tsv" \
+    || { say "cannot record the exit code for $id"; exit 2; }
   say "$id: command exit $rc after $(( $(date +%s) - start ))s"
   if res="$(judge "$dir/verdict.json" "$id" "$rc" "$OUT/verdicts/$id.json")"; then
     say "$id: PASS"
