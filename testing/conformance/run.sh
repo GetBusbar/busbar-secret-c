@@ -218,9 +218,9 @@ run_suite() {
 # Bind a completed generation to this invocation, its exact control inputs and verdict bytes.
 # The caller must separately require the job's actual successful result before importing it.
 invocation_receipt() {
-  python3 -I - "$1" "$W/invocation.json" "$OUT" "${2:-0}" <<'PYINVOCATION'
+  python3 -I - "$1" "$W/invocation.json" "$OUT" "${2:-0}" "${3:-}" <<'PYINVOCATION'
 import datetime, hashlib, json, os, pathlib, subprocess, sys, uuid
-phase, journal, output, exit_code = sys.argv[1:]
+phase, journal, output, exit_code, rcs_path = sys.argv[1:]
 root = pathlib.Path.cwd()
 def now():
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -230,6 +230,15 @@ def inputs():
     required = ("testing/conformance/run.sh", "testing/conformance/tools.sh", "testing/conformance/suites.tsv")
     optional = (".busbar-ref", "Cargo.toml", "Cargo.lock", "rust-toolchain", "rust-toolchain.toml")
     return {name: digest(root / name) for name in required + optional if name in required or (root / name).is_file()}
+def suite_rcs():
+    out = {}
+    if rcs_path and pathlib.Path(rcs_path).is_file():
+        for line in pathlib.Path(rcs_path).read_text().splitlines():
+            if not line.strip():
+                continue
+            sid, rc_s = line.split("\t", 1)
+            out[sid] = int(rc_s)
+    return out
 try:
     if phase == "start":
         record = {"schema": "busbar.conformance.invocation/1", "invocation_id": uuid.uuid4().hex,
@@ -242,7 +251,12 @@ try:
         if record["inputs"] != inputs() or record["commit"] != head:
             raise ValueError("source or conformance inputs changed during the invocation")
         verdicts = pathlib.Path(output) / "verdicts"
-        record.update(exit_code=int(exit_code), finished_at=now(), verdicts={p.name: digest(p) for p in sorted(verdicts.glob("*.json"))})
+        record.update(
+            exit_code=int(exit_code),
+            finished_at=now(),
+            verdicts={p.name: digest(p) for p in sorted(verdicts.glob("*.json"))},
+            suite_exit_codes=suite_rcs(),
+        )
         if not record["verdicts"]:
             raise ValueError("no verdicts to publish")
         temporary = pathlib.Path(output) / ".invocation.json"
@@ -280,9 +294,13 @@ selftest() (
   expect 1 "an older subject cannot be stamped current" '{"suite":"s1","status":"pass","armed":true,"commit":"2222222222222222222222222222222222222222"}' 0
   expect 1 "another core cannot be stamped current" '{"suite":"s1","status":"pass","armed":true,"core_pin":"2222222222222222222222222222222222222222"}' 0
   expect 1 "another repo cannot be stamped current" '{"suite":"s1","status":"pass","armed":true,"repo":"other/repo"}' 0
-  judge <(printf '%s' '{"suite":"s1","status":"pass","armed":true}') s1 0 "$t/out.json" >/dev/null
-  python3 -I -c 'import json,sys; v=json.load(open(sys.argv[1])); assert v["repo"]=="selftest/repo" and v["core_pin"].startswith("0000") and v["evidence"].endswith("&head=1111111111111111111111111111111111111111"), v' "$t/out.json" \
-    && echo "  ok: the stamp names the repo, the commit, the core pin and the move" || { echo "selftest FAILED: the stamp"; ok=1; }
+  rm -f "$t/out.json"
+  if judge <(printf '%s' '{"suite":"s1","status":"pass","armed":true}') s1 0 "$t/out.json" >/dev/null \
+    && python3 -I -c 'import json,sys; v=json.load(open(sys.argv[1])); assert v["status"]=="pass" and v["repo"]=="selftest/repo" and v["core_pin"].startswith("0000") and v["evidence"].endswith("&head=1111111111111111111111111111111111111111"), v' "$t/out.json"; then
+    echo "  ok: the stamp names the repo, the commit, the core pin and the move"
+  else
+    echo "selftest FAILED: the stamp"; ok=1
+  fi
   return "$ok"
 )
 
@@ -313,10 +331,13 @@ FETCH_TIMEOUT="${CONFORMANCE_FETCH_TIMEOUT_SECONDS-300}"
   || { say "CONFORMANCE_FETCH_TIMEOUT_SECONDS must be an integer from 1 to 3600"; exit 2; }
 
 [ -f "$LIST" ] || { say "$LIST is missing"; exit 2; }
-if [ ! -s "$LIST" ] || ! grep -qvE '^[[:space:]]*(#|$)' "$LIST"; then
-  say "this repo lists no suites ($LIST); nothing to judge"
-  exit 0
-fi
+grep_rc=0
+grep -qvE '^[[:space:]]*(#|$)' "$LIST" || grep_rc=$?
+case "$grep_rc" in
+  0) ;;
+  1) say "this repo lists no suites ($LIST); nothing to judge"; exit 0 ;;
+  *) say "$LIST could not be read"; exit 2 ;;
+esac
 
 # Validate the entire list before fetching core or provisioning any tool.
 awk -F '\t' '!/^[[:space:]]*(#|$)/ {
@@ -424,6 +445,7 @@ invocation_receipt start || exit 2
 . testing/conformance/tools.sh "${tools[@]}" || { say "the pinned tools could not be provisioned"; exit 2; }
 
 fail=0; n=0
+: > "$W/suite_rcs.tsv"
 while IFS=$'\t' read -r id cmd || [ -n "$id" ]; do
   # Blank and comment lines, leading whitespace included, as the emptiness and duplicate checks skip them.
   case "${id#"${id%%[![:space:]]*}"}" in ''|\#*) continue ;; esac
@@ -433,6 +455,7 @@ while IFS=$'\t' read -r id cmd || [ -n "$id" ]; do
   say "=== $id: $cmd"
   start=$(date +%s); rc=0
   ( export CONFORMANCE_SUITE="$id" CONFORMANCE_OUT="$dir"; run_suite "$cmd" ) || rc=$?
+  printf '%s\t%s\n' "$id" "$rc" >> "$W/suite_rcs.tsv"
   say "$id: command exit $rc after $(( $(date +%s) - start ))s"
   if res="$(judge "$dir/verdict.json" "$id" "$rc" "$OUT/verdicts/$id.json")"; then
     say "$id: PASS"
@@ -448,5 +471,5 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob("*.json")):
         with path.open() as stream:
             print(f"{json.load(stream)['status']}  {path.stem}")
 PYSUMMARY
-invocation_receipt finish "$fail" || exit 2
+invocation_receipt finish "$fail" "$W/suite_rcs.tsv" || exit 2
 exit "$fail"
