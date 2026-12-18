@@ -949,16 +949,33 @@ static void nesting_is_capped(void) {
 
 static void the_decoding_scratch_is_wiped(void) {
     char why[256] = { 0 };
-    decoding_scratch_cleared = 1;
+    decoding_scratch_cleared = -1;
     CHECK(validate("{\"values\":{\"api\":\"k\\ud83d\\udca9y\"}}", why, sizeof why),
           "the surrogate pair validates: %s", why);
-    CHECK(decoding_scratch_cleared,
+    CHECK(decoding_scratch_cleared == 1,
           "successful decoding clears its live code point, surrogate, hex and encoded scratch");
-    decoding_scratch_cleared = 1;
+    decoding_scratch_cleared = -1;
     CHECK(!validate("{\"values\":{\"api\":\"k\\ud83dX\"}}", why, sizeof why),
           "an incomplete surrogate is refused");
-    CHECK(decoding_scratch_cleared,
+    CHECK(decoding_scratch_cleared == 1,
           "failed decoding clears its live code point, surrogate, hex and encoded scratch");
+    {
+        static const char bad_str[] = "\"abc\\ud83dX\"";
+        struct cursor cur = { (const uint8_t *)bad_str, (const uint8_t *)bad_str + sizeof bad_str - 1 };
+        uint8_t out_buf[16];
+        size_t got_len = 0;
+        size_t k;
+        int all_zero = 1;
+        memset(out_buf, 0xAA, sizeof out_buf);
+        CHECK(!string_prefix(&cur, out_buf, sizeof out_buf, &got_len),
+              "malformed escape string_prefix is refused");
+        for (k = 0; k < sizeof out_buf; k++) {
+            if (out_buf[k] != 0) {
+                all_zero = 0;
+            }
+        }
+        CHECK(all_zero, "failed string_prefix wipes partial out buffer");
+    }
 }
 
 static void raw_bytes_must_be_utf8(void) {
@@ -1008,13 +1025,70 @@ static void raw_bytes_must_be_utf8(void) {
 }
 
 static void every_json_whitespace_separates_tokens(void) {
+    static const uint8_t bad_ctrl[] = { 0x00, 0x01, 0x0B, 0x0C, 0x1F };
     const void *inst = open_instance("\r\n{\r\n\t\"values\"\t:\n{\n\t\t\"db\" :\t\"x\",\r\n\t\t\"api\"\n:\r"
                                      "\"y\"\n\t}\r\n}\n\t ");
+    size_t k;
+    char why[256] = { 0 };
+    uint32_t kind;
     CHECK(inst != 0, "settings separated by tab, CR and LF open");
     if (inst == 0) {
         return;
     }
     serves_bytes(inst, "\n{\r\n\t\"name\"\t:\n\"api\"\r\n}\t", (const uint8_t *)"y", 1);
+
+    for (k = 0; k < sizeof bad_ctrl / sizeof bad_ctrl[0]; k++) {
+        uint8_t cfg[64];
+        uint8_t ref[64];
+        uint8_t buf[16];
+        size_t got = 0;
+        uint8_t b = bad_ctrl[k];
+        /* 0: before token, 1: between tokens, 2: after token */
+        int pos;
+        for (pos = 0; pos < 3; pos++) {
+            size_t cfg_len = 0, ref_len = 0;
+            if (pos == 0) {
+                cfg[cfg_len++] = b;
+                memcpy(cfg + cfg_len, "{\"values\":{\"db\":\"x\"}}", 21);
+                cfg_len += 21;
+                ref[ref_len++] = b;
+                memcpy(ref + ref_len, "{\"name\":\"db\"}", 13);
+                ref_len += 13;
+            } else if (pos == 1) {
+                memcpy(cfg + cfg_len, "{\"values\":", 10);
+                cfg_len += 10;
+                cfg[cfg_len++] = b;
+                memcpy(cfg + cfg_len, "{\"db\":\"x\"}}", 11);
+                cfg_len += 11;
+                memcpy(ref + ref_len, "{\"name\":", 8);
+                ref_len += 8;
+                ref[ref_len++] = b;
+                memcpy(ref + ref_len, "\"db\"}", 5);
+                ref_len += 5;
+            } else {
+                memcpy(cfg + cfg_len, "{\"values\":{\"db\":\"x\"}}", 21);
+                cfg_len += 21;
+                cfg[cfg_len++] = b;
+                memcpy(ref + ref_len, "{\"name\":\"db\"}", 13);
+                ref_len += 13;
+                ref[ref_len++] = b;
+            }
+            CHECK(!open_bytes((bb_bytes){ cfg, cfg_len }, BB_OPEN_DRY_RUN, 0, why, sizeof why) &&
+                      strcmp(why, NOT_OBJECT_TEXT) == 0,
+                  "DRY_RUN refuses non-JSON control 0x%02x pos %d: '%s'", b, pos, why);
+            CHECK(!open_bytes((bb_bytes){ cfg, cfg_len }, 0, 0, why, sizeof why) &&
+                      strcmp(why, NOT_OBJECT_TEXT) == 0,
+                  "open refuses non-JSON control 0x%02x pos %d: '%s'", b, pos, why);
+            CHECK(resolve_bytes(inst, (bb_bytes){ ref, ref_len }, buf, sizeof buf, &got, &kind, why,
+                                sizeof why) == T_REFUSED &&
+                      kind == KIND_INVALID &&
+                      strcmp(why, pos == 0 ? "secret settings are not a JSON object"
+                                           : BAD_REFERENCE_OBJECT_TEXT) == 0,
+                  "resolve refuses non-JSON control 0x%02x pos %d: kind=%u '%s'", b, pos,
+                  (unsigned)kind, why);
+        }
+    }
+
     close_instance(inst);
 }
 
@@ -1532,6 +1606,47 @@ static void a_full_instance_finds_every_name_and_no_other(void) {
     }
 }
 
+/* Settings with >1365 depth-1 members in <= 8192 bytes exercise the MAX_SLOTS clamp on sc_open's stack
+ * index without overflowing offsets[MAX_SLOTS]. */
+static void many_nested_members_clamp_slot_count(void) {
+    uint16_t offsets[MAX_SLOTS], lengths[MAX_SLOTS];
+    size_t slot_count = 0;
+    const char *why_direct;
+    char buf[8193];
+    size_t n, k;
+
+    /* 1629 empty-key entries under `"x"`: 6 + 1628*5 + 4 + 2 = 8152 <= 8192 bytes, ~3260 slots unclamped. */
+    n = (size_t)snprintf(buf, sizeof buf, "{\"x\":{");
+    for (k = 0; k < 1629; k++) {
+        memcpy(buf + n, k ? ",\"\":0" : "\"\":0", k ? 5 : 4);
+        n += k ? 5 : 4;
+    }
+    memcpy(buf + n, "}}", 3);
+    n += 2;
+    CHECK(n <= SETTINGS_CAP, "nested many-member payload fits cap: %zu", n);
+    why_direct = settings_refusal((const uint8_t *)buf, n, offsets, lengths, &slot_count);
+    CHECK(why_direct != 0 && strcmp(why_direct, ONLY_VALUES_TEXT) == 0 && slot_count == MAX_SLOTS,
+          "settings_refusal clamps slot_count=%zu <= MAX_SLOTS=%u (%s)", slot_count,
+          (unsigned)MAX_SLOTS, why_direct ? why_direct : "(null)");
+    refused_settings_everywhere(buf, ONLY_VALUES_TEXT);
+
+    /* Same 1629 entries under `"values"`: 11 + 1628*5 + 4 + 2 = 8157 <= 8192 bytes, hits EMPTY_NAME cleanly. */
+    n = (size_t)snprintf(buf, sizeof buf, "{\"values\":{");
+    for (k = 0; k < 1629; k++) {
+        memcpy(buf + n, k ? ",\"\":0" : "\"\":0", k ? 5 : 4);
+        n += k ? 5 : 4;
+    }
+    memcpy(buf + n, "}}", 3);
+    n += 2;
+    CHECK(n <= SETTINGS_CAP, "values many-member payload fits cap: %zu", n);
+    slot_count = 0;
+    why_direct = settings_refusal((const uint8_t *)buf, n, offsets, lengths, &slot_count);
+    CHECK(why_direct != 0 && strcmp(why_direct, EMPTY_NAME) == 0 && slot_count == MAX_SLOTS,
+          "values_refusal clamps slot_count=%zu <= MAX_SLOTS=%u (%s)", slot_count,
+          (unsigned)MAX_SLOTS, why_direct ? why_direct : "(null)");
+    refused_settings_everywhere(buf, EMPTY_NAME);
+}
+
 /* codeaudit round 1: describe, given a host that will not grow the answer, fails whole rather than answering a truncated describe. */
 static void describe_with_a_refusing_grow_fails_whole(void) {
     bb_raw_out o = t_out(BB_RAW_OUT_MIN);
@@ -1620,6 +1735,7 @@ int main(void) {
     reference_refusals_keep_their_order();
     escaped_names_at_and_beyond_the_cap();
     a_full_instance_finds_every_name_and_no_other();
+    many_nested_members_clamp_slot_count();
     describe_with_a_refusing_grow_fails_whole();
     an_open_out_of_memory_fails_internal();
     CHECK(T_SEEN.crypto_calls == 0 && T_SEEN.admits == 0 && T_SEEN.logs == 0,
