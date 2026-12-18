@@ -183,7 +183,7 @@ cc -std=c11 -Wall -Wextra -Werror -pedantic -fPIC -fvisibility=hidden -shared \
 ```
 
 On macOS use `-dynamiclib` and `target/libbusbar_secret_c.dylib`. A release build passes its build
-id as `-DBB_BUILD_ID_BYTES=0x..,...` (exactly 32 bytes, checked at compile time). Without it the
+id as `-DBB_BUILD_ID_BYTES=0x..,...` (exactly 32 bytes, not all zero, checked at compile time). Without it the
 build id is zero and the stamp says STAMP_LOCAL_BUILD.
 
 ## Tests

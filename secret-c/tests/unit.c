@@ -21,10 +21,23 @@
 #include "busbar_plugin.h"
 #include <stdlib.h>
 
+/* The plugin's allocations: counted, the last one's block and size kept (so a close wipe is held to the
+ * size open allocated, not to the wipe's own arithmetic), and the next one failed on request. */
 static size_t plugin_alloc_calls;
+static int plugin_alloc_fail_next;
+static const void *plugin_last_alloc;
+static size_t plugin_last_alloc_size;
 static void *unit_plugin_malloc(size_t n) {
+    void *p;
     plugin_alloc_calls++;
-    return malloc(n);
+    if (plugin_alloc_fail_next) {
+        plugin_alloc_fail_next = 0;
+        return 0;
+    }
+    p = malloc(n);
+    plugin_last_alloc = p;
+    plugin_last_alloc_size = n;
+    return p;
 }
 
 /* One translation unit with the plugin source, in unit mode. */
@@ -94,7 +107,7 @@ static int validate(const char *settings, char *why, size_t cap) {
 }
 
 static const void *open_instance(const char *settings) {
-    char why[256];
+    char why[256] = { 0 };
     const void *inst = 0;
     open_bytes(t_bytes(settings), 0, &inst, why, sizeof why);
     return inst;
@@ -166,7 +179,7 @@ static int resolve(const void *inst, const char *reference, uint32_t *kind, char
 
 static void serves_bytes(const void *inst, const char *reference, const uint8_t *expected, size_t len) {
     static uint8_t buf[2048];
-    char why[256];
+    char why[256] = { 0 };
     uint32_t kind;
     size_t got;
     int r = resolve_bytes(inst, t_bytes(reference), buf, sizeof buf, &got, &kind, why, sizeof why);
@@ -177,15 +190,15 @@ static void serves_bytes(const void *inst, const char *reference, const uint8_t 
 
 /* The instance's kept settings (the plugin source is this translation unit, so its struct is in reach). */
 static uint8_t *kept(const void *inst, size_t *len) {
-    struct instance *s = (struct instance *)(uintptr_t)inst;
+    const struct instance *s = inst;
     *len = s->settings_len;
-    return (uint8_t *)(s->offsets + s->slot_count);
+    return (uint8_t *)(uintptr_t)instance_settings(s);
 }
 
 static int held_copies(const void *inst, const char *needle) {
     const struct instance *s = (const struct instance *)(uintptr_t)inst;
     const uint8_t *mem = (const uint8_t *)s;
-    size_t len = sizeof *s + s->slot_count * sizeof *s->offsets + s->settings_len;
+    size_t len = instance_size(s->slot_count, s->settings_len);
     size_t n = strlen(needle), k;
     int copies = 0;
     for (k = 0; k + n <= len; k++) {
@@ -196,8 +209,25 @@ static int held_copies(const void *inst, const char *needle) {
     return copies;
 }
 
+/* The size open allocated for this instance, which must be the plugin's last allocation. */
+static size_t allocated_for(const void *inst) {
+    int last = inst != 0 && inst == plugin_last_alloc;
+    CHECK(last, "the instance is the plugin's last allocation");
+    return last ? plugin_last_alloc_size : 0;
+}
+
+/* close, holding the wipe to every byte open allocated: a shorter wipe frees kept bytes unwiped. */
+static void close_wiped(const void *inst, size_t allocated, const char *what) {
+    last_close_wiped = -1;
+    last_close_wiped_len = 0;
+    close_instance(inst);
+    CHECK(last_close_wiped == 1 && allocated != 0 && last_close_wiped_len == allocated,
+          "%s: close zeroes all %zu allocated bytes before the free: wiped %d over %zu bytes", what,
+          allocated, last_close_wiped, last_close_wiped_len);
+}
+
 static void refused_settings_everywhere(const char *settings, const char *expected) {
-    char why[256];
+    char why[256] = { 0 };
     CHECK(!validate(settings, why, sizeof why) && strcmp(why, expected) == 0,
           "DRY_RUN refusal: '%s'", why);
     CHECK(!open_text(settings, why, sizeof why) && strcmp(why, expected) == 0, "open refusal: '%s'",
@@ -212,9 +242,10 @@ static void refused_settings_everywhere(const char *settings, const char *expect
 static void a_resolve_leaves_no_copy_behind(void) {
     const void *inst = open_instance("{\"values\": {\"db\": \"" CANARY "\"}}");
     const void *esc;
-    size_t allocs_before;
+    size_t allocs_before, allocated;
     CHECK(inst != 0, "opens");
     if (inst != 0) {
+        allocated = allocated_for(inst);
         CHECK(held_copies(inst, CANARY) == 1, "the instance holds the value once: %d",
               held_copies(inst, CANARY));
         allocs_before = plugin_alloc_calls;
@@ -223,13 +254,13 @@ static void a_resolve_leaves_no_copy_behind(void) {
               "resolve allocated %zu heap blocks", plugin_alloc_calls - allocs_before);
         CHECK(held_copies(inst, CANARY) == 1, "resolve left a copy in the plugin: %d copies",
               held_copies(inst, CANARY));
-        close_instance(inst);
-        CHECK(last_close_wiped == 1, "close wiped the settings before freeing them");
+        close_wiped(inst, allocated, "plain settings");
     }
 
     esc = open_instance("{\"values\": {\"db\": \"" ESCAPED_CANARY "\"}}");
     CHECK(esc != 0, "escaped canary opens");
     if (esc != 0) {
+        allocated = allocated_for(esc);
         CHECK(held_copies(esc, CANARY) == 0, "escaped settings hold no decoded canary: %d",
               held_copies(esc, CANARY));
         allocs_before = plugin_alloc_calls;
@@ -238,8 +269,7 @@ static void a_resolve_leaves_no_copy_behind(void) {
               "escaped resolve allocated %zu heap blocks", plugin_alloc_calls - allocs_before);
         CHECK(held_copies(esc, CANARY) == 0, "escaped resolve retained decoded canary: %d copies",
               held_copies(esc, CANARY));
-        close_instance(esc);
-        CHECK(last_close_wiped == 1, "close wiped escaped settings before freeing them");
+        close_wiped(esc, allocated, "escaped settings");
     }
 }
 
@@ -257,7 +287,7 @@ static void a_value_over_the_first_buffer_grows_the_answer(void) {
     static char settings[1200];
     bb_raw_out o;
     uint32_t status = 0, code = 0;
-    char why[256];
+    char why[256] = { 0 };
     const uint8_t *body;
     uint32_t len;
     bb_status s;
@@ -379,7 +409,7 @@ static void a_call_is_read_by_prefix_and_a_short_one_is_a_fault(void) {
 static char big_value[2200];
 
 static void settings_are_judged_whole(void) {
-    char why[256];
+    char why[256] = { 0 };
     size_t k;
     CHECK(validate("{\"values\": {\"db\": \"x\"}}", why, sizeof why), "good settings: %s", why);
     CHECK(!validate("{\"values\": {\"db\": \"x\"}, \"valuse\": {}}", why, sizeof why) &&
@@ -401,7 +431,7 @@ static void settings_are_judged_whole(void) {
 }
 
 static void references_name_only_a_non_empty_name(void) {
-    char why[256];
+    char why[256] = { 0 };
     uint32_t kind;
     const void *inst = open_instance("{\"values\": {\"db\": \"s3cr3t\"}}");
     CHECK(inst != 0, "opens");
@@ -422,7 +452,7 @@ static void references_name_only_a_non_empty_name(void) {
 /* MIN-3 opens one instance per open: two live instances each serve their own values, and a refused
  * open touches neither. */
 static void instances_are_independent(void) {
-    char why[256];
+    char why[256] = { 0 };
     const void *one = open_instance("{\"values\": {\"db\": \"first\"}}");
     const void *two = open_instance("{\"values\": {\"db\": \"second\"}}");
     CHECK(one != 0 && two != 0 && one != two, "two instances open at once");
@@ -478,7 +508,7 @@ static void a_truncated_copy_is_refused_and_wiped(void) {
 
 static void a_value_at_the_cap_is_served(void) {
     static uint8_t want[1024];
-    char why[256];
+    char why[256] = { 0 };
     size_t k;
     const void *inst;
     strcpy(cap_value, "{\"values\": {\"cap\": \"");
@@ -500,7 +530,7 @@ static void a_value_at_the_cap_is_served(void) {
 static char long_name[1100];
 
 static void every_kept_name_can_be_resolved(void) {
-    char why[256];
+    char why[256] = { 0 };
     size_t k;
     CHECK(!validate("{\"values\": {\"a\": \"x\"}, \"values\": {\"b\": \"y\"}}", why, sizeof why) &&
               strcmp(why, "settings: `values` is given more than once") == 0,
@@ -534,7 +564,7 @@ static void every_kept_name_can_be_resolved(void) {
 }
 
 static void a_reference_names_name_once_as_a_string(void) {
-    char why[256];
+    char why[256] = { 0 };
     uint32_t kind;
     const void *inst = open_instance("{\"values\": {\"db\": \"one\"}}");
     CHECK(inst != 0, "opens");
@@ -552,7 +582,7 @@ static void a_reference_names_name_once_as_a_string(void) {
 }
 
 static void a_surrogate_pair_decodes_to_utf8(void) {
-    char why[256];
+    char why[256] = { 0 };
     const void *inst = open_instance("{\"values\": {\"e\": \"a\\ud83d\\ude00b\"}}");
     CHECK(inst != 0, "a surrogate pair opens");
     if (inst != 0) {
@@ -569,7 +599,7 @@ static void a_surrogate_pair_decodes_to_utf8(void) {
 }
 
 static void instance_settings_use_the_shared_grammar(void) {
-    char why[256];
+    char why[256] = { 0 };
     refused_settings_everywhere("", NONE_TEXT);
     refused_settings_everywhere("{}", "settings: `values` is required");
     refused_settings_everywhere("{\"values\": []}", "settings: `values` must be an object");
@@ -579,7 +609,7 @@ static void instance_settings_use_the_shared_grammar(void) {
 }
 
 static void reference_refusals_use_the_vault_grammar(void) {
-    char why[256];
+    char why[256] = { 0 };
     uint32_t kind;
     const void *inst = open_instance("{\"values\": {\"db\": \"s3cr3t\"}}");
     CHECK(inst != 0, "opens");
@@ -602,7 +632,7 @@ static void reference_refusals_use_the_vault_grammar(void) {
 }
 
 static void resolve_refuses_empty_material_in_the_shared_words(void) {
-    char why[256];
+    char why[256] = { 0 };
     uint32_t kind;
     size_t len, k;
     const char *from = "{\"values\": {\"db\": \" \"}}";
@@ -628,6 +658,33 @@ static void resolve_refuses_empty_material_in_the_shared_words(void) {
     close_instance(inst);
 }
 
+static void resolve_rejects_a_changed_decoded_length(void) {
+    static const char plain[] = "{\"values\":{\"db\":\"longer\"}}";
+    static const char escaped[] = "{\"values\":{\"db\":\"\\u0041\"}}";
+    const char *settings[] = { plain, escaped };
+    size_t k;
+    for (k = 0; k < 2; k++) {
+        const void *inst = open_instance(settings[k]);
+        char why[256] = { 0 };
+        uint32_t kind;
+        size_t len;
+        uint8_t *mem;
+        CHECK(inst != 0, "opens for a changed decoded length");
+        if (inst == 0) {
+            continue;
+        }
+        mem = kept(inst, &len);
+        CHECK(len == strlen(settings[1 - k]), "replacement fits the kept settings");
+        if (len == strlen(settings[1 - k])) {
+            memcpy(mem, settings[1 - k], len);
+            CHECK(resolve(inst, "{\"name\":\"db\"}", &kind, why, sizeof why) == T_FAILED &&
+                      kind == KIND_INTERNAL,
+                  "a changed decoded length fails without serving a value: %u '%s'", kind, why);
+        }
+        close_instance(inst);
+    }
+}
+
 static void prefix_and_escaped_names_resolve_their_own_material(void) {
     const void *inst = open_instance("{\"values\":{\"ab\":\"AB\",\"a\":\"A\",\"b\":\"B\",\"e\\u0073c\":\"E\"}}");
     CHECK(inst != 0, "prefix and escaped names open");
@@ -645,7 +702,7 @@ static void prefix_and_escaped_names_resolve_their_own_material(void) {
 
 static void names_at_and_beyond_the_existing_cap(void) {
     static char settings[1100], reference[1100];
-    char why[256];
+    char why[256] = { 0 };
     size_t start, k;
     uint32_t kind;
     const void *inst;
@@ -676,7 +733,7 @@ static void names_at_and_beyond_the_existing_cap(void) {
 
 static void settings_at_the_existing_cap_and_diagnostic_boundaries(void) {
     static char settings[8194];
-    char why[256];
+    char why[256] = { 0 };
     size_t start;
     const void *inst;
     strcpy(settings, "{\"values\":{\"db\":\"x\"}}");
@@ -807,7 +864,7 @@ static void refused_candidates_are_not_echoed_or_kept(void) {
         for (flags = 0; flags <= BB_OPEN_DRY_RUN; flags++) {
             bb_raw_out o = t_out(BB_RAW_OUT_MIN);
             uint32_t status = 0, code = 0;
-            char why[256];
+            char why[256] = { 0 };
             bb_status s = t_open(plugin(), t_bytes(cases[k].settings), flags, &o);
             CHECK(s == BB_REFUSED && t_fail(&o, &status, &code, why, sizeof why) &&
                       code == BB_R_CONFIG && strcmp(why, cases[k].why) == 0,
@@ -824,7 +881,7 @@ static void refused_candidates_are_not_echoed_or_kept(void) {
 
 static void every_escape_decodes_to_its_bytes(void) {
     static const char want[] = "q\"b\\s/\bf\fn\nr\rt\t" "\xE2\x82\xAC" "e";
-    char why[256];
+    char why[256] = { 0 };
     const void *inst = open_instance("{\"values\": {\"e\": \"q\\\"b\\\\s\\/\\bf\\fn\\nr\\rt\\t\\u20ace\"}}");
     CHECK(inst != 0, "every escape opens");
     if (inst != 0) {
@@ -853,7 +910,7 @@ static void nest(size_t n, const char *open_, const char *inner, const char *clo
 }
 
 static void nesting_is_capped(void) {
-    char why[256];
+    char why[256] = { 0 };
     uint32_t kind;
     const void *inst;
     nest(31, "{\"values\": {\"db\": \"x\"}, \"x\": ", "", "}");
@@ -891,17 +948,34 @@ static void nesting_is_capped(void) {
 }
 
 static void the_decoding_scratch_is_wiped(void) {
-    char why[256];
-    decoding_scratch_cleared = 1;
+    char why[256] = { 0 };
+    decoding_scratch_cleared = -1;
     CHECK(validate("{\"values\":{\"api\":\"k\\ud83d\\udca9y\"}}", why, sizeof why),
           "the surrogate pair validates: %s", why);
-    CHECK(decoding_scratch_cleared,
+    CHECK(decoding_scratch_cleared == 1,
           "successful decoding clears its live code point, surrogate, hex and encoded scratch");
-    decoding_scratch_cleared = 1;
+    decoding_scratch_cleared = -1;
     CHECK(!validate("{\"values\":{\"api\":\"k\\ud83dX\"}}", why, sizeof why),
           "an incomplete surrogate is refused");
-    CHECK(decoding_scratch_cleared,
+    CHECK(decoding_scratch_cleared == 1,
           "failed decoding clears its live code point, surrogate, hex and encoded scratch");
+    {
+        static const char bad_str[] = "\"abc\\ud83dX\"";
+        struct cursor cur = { (const uint8_t *)bad_str, (const uint8_t *)bad_str + sizeof bad_str - 1 };
+        uint8_t out_buf[16];
+        size_t got_len = 0;
+        size_t k;
+        int all_zero = 1;
+        memset(out_buf, 0xAA, sizeof out_buf);
+        CHECK(!string_prefix(&cur, out_buf, sizeof out_buf, &got_len),
+              "malformed escape string_prefix is refused");
+        for (k = 0; k < sizeof out_buf; k++) {
+            if (out_buf[k] != 0) {
+                all_zero = 0;
+            }
+        }
+        CHECK(all_zero, "failed string_prefix wipes partial out buffer");
+    }
 }
 
 static void raw_bytes_must_be_utf8(void) {
@@ -951,13 +1025,70 @@ static void raw_bytes_must_be_utf8(void) {
 }
 
 static void every_json_whitespace_separates_tokens(void) {
+    static const uint8_t bad_ctrl[] = { 0x00, 0x01, 0x0B, 0x0C, 0x1F };
     const void *inst = open_instance("\r\n{\r\n\t\"values\"\t:\n{\n\t\t\"db\" :\t\"x\",\r\n\t\t\"api\"\n:\r"
                                      "\"y\"\n\t}\r\n}\n\t ");
+    size_t k;
+    char why[256] = { 0 };
+    uint32_t kind;
     CHECK(inst != 0, "settings separated by tab, CR and LF open");
     if (inst == 0) {
         return;
     }
     serves_bytes(inst, "\n{\r\n\t\"name\"\t:\n\"api\"\r\n}\t", (const uint8_t *)"y", 1);
+
+    for (k = 0; k < sizeof bad_ctrl / sizeof bad_ctrl[0]; k++) {
+        uint8_t cfg[64];
+        uint8_t ref[64];
+        uint8_t buf[16];
+        size_t got = 0;
+        uint8_t b = bad_ctrl[k];
+        /* 0: before token, 1: between tokens, 2: after token */
+        int pos;
+        for (pos = 0; pos < 3; pos++) {
+            size_t cfg_len = 0, ref_len = 0;
+            if (pos == 0) {
+                cfg[cfg_len++] = b;
+                memcpy(cfg + cfg_len, "{\"values\":{\"db\":\"x\"}}", 21);
+                cfg_len += 21;
+                ref[ref_len++] = b;
+                memcpy(ref + ref_len, "{\"name\":\"db\"}", 13);
+                ref_len += 13;
+            } else if (pos == 1) {
+                memcpy(cfg + cfg_len, "{\"values\":", 10);
+                cfg_len += 10;
+                cfg[cfg_len++] = b;
+                memcpy(cfg + cfg_len, "{\"db\":\"x\"}}", 11);
+                cfg_len += 11;
+                memcpy(ref + ref_len, "{\"name\":", 8);
+                ref_len += 8;
+                ref[ref_len++] = b;
+                memcpy(ref + ref_len, "\"db\"}", 5);
+                ref_len += 5;
+            } else {
+                memcpy(cfg + cfg_len, "{\"values\":{\"db\":\"x\"}}", 21);
+                cfg_len += 21;
+                cfg[cfg_len++] = b;
+                memcpy(ref + ref_len, "{\"name\":\"db\"}", 13);
+                ref_len += 13;
+                ref[ref_len++] = b;
+            }
+            CHECK(!open_bytes((bb_bytes){ cfg, cfg_len }, BB_OPEN_DRY_RUN, 0, why, sizeof why) &&
+                      strcmp(why, NOT_OBJECT_TEXT) == 0,
+                  "DRY_RUN refuses non-JSON control 0x%02x pos %d: '%s'", b, pos, why);
+            CHECK(!open_bytes((bb_bytes){ cfg, cfg_len }, 0, 0, why, sizeof why) &&
+                      strcmp(why, NOT_OBJECT_TEXT) == 0,
+                  "open refuses non-JSON control 0x%02x pos %d: '%s'", b, pos, why);
+            CHECK(resolve_bytes(inst, (bb_bytes){ ref, ref_len }, buf, sizeof buf, &got, &kind, why,
+                                sizeof why) == T_REFUSED &&
+                      kind == KIND_INVALID &&
+                      strcmp(why, pos == 0 ? "secret settings are not a JSON object"
+                                           : BAD_REFERENCE_OBJECT_TEXT) == 0,
+                  "resolve refuses non-JSON control 0x%02x pos %d: kind=%u '%s'", b, pos,
+                  (unsigned)kind, why);
+        }
+    }
+
     close_instance(inst);
 }
 
@@ -997,7 +1128,7 @@ static void every_json_value_type_parses_before_the_settings_rules(void) {
 static void refused_exact_everywhere(const char *text) {
     size_t n = strlen(text);
     uint8_t *exact = malloc(n);
-    char why[256];
+    char why[256] = { 0 };
     bb_bytes b;
     CHECK(exact != 0, "allocates");
     if (exact == 0) {
@@ -1055,7 +1186,7 @@ static void malformed_json_tokens_are_refused_as_malformed(void) {
 /* Bytes with a length but no pointer are not an object (settings) nor a request (resolve): refused,
  * never dereferenced. */
 static void a_null_pointer_with_a_length_is_refused(void) {
-    char why[256];
+    char why[256] = { 0 };
     uint32_t kind;
     size_t got;
     const void *inst;
@@ -1102,7 +1233,7 @@ static void a_reference_arrives_as_one_config_record(void) {
         "a request shorter than a record head",
     };
     uint8_t rec[32];
-    char why[256];
+    char why[256] = { 0 };
     uint32_t kind;
     size_t got, k;
     const void *inst = open_instance("{\"values\":{\"db\":\"x\"}}");
@@ -1157,7 +1288,7 @@ static void bytes_after_the_config_record_are_refused(void) {
     };
     static const size_t extra[] = { 1, 1, 7, 8, 24 };
     uint8_t rec[64];
-    char why[256];
+    char why[256] = { 0 };
     uint32_t kind;
     size_t got, k;
     const void *inst = open_instance("{\"values\":{\"db\":\"x\"}}");
@@ -1188,7 +1319,7 @@ static void exactly_one_config_record_resolves_with_additive_fields(void) {
     static const char exact[] = "{\"name\":\"db\"}   "; /* 16 bytes: no pad */
     uint8_t rec[32];
     uint8_t buf[8];
-    char why[256];
+    char why[256] = { 0 };
     uint32_t kind;
     size_t got;
     bb_bytes request, blobs[3];
@@ -1231,7 +1362,7 @@ static char long_key_text[1300];
  * steps over it to find `name` (were it read as malformed, `name` would be missed), and refuses it
  * as an extra member wherever it sits. */
 static void a_key_longer_than_any_name_is_an_extra_member(void) {
-    char why[256];
+    char why[256] = { 0 };
     uint32_t kind;
     size_t n;
     const void *inst;
@@ -1249,6 +1380,14 @@ static void a_key_longer_than_any_name_is_an_extra_member(void) {
     CHECK(resolve(inst, long_key_text, &kind, why, sizeof why) == T_REFUSED && kind == KIND_INVALID &&
               strcmp(why, NAMES_ONLY_TEXT) == 0,
           "a long extra key before `name` is refused as extra: %u '%s'", (unsigned)kind, why);
+    strcpy(long_key_text + n + 1100, "\\u006b\":\"db\",\"name\":\"db\"}");
+    CHECK(resolve(inst, long_key_text, &kind, why, sizeof why) == T_REFUSED && kind == KIND_INVALID &&
+              strcmp(why, NAMES_ONLY_TEXT) == 0,
+          "a long plain prefix followed by an escape is still an extra key: %u '%s'", kind, why);
+    strcpy(long_key_text + n + 1100, "\\u00zz\":\"db\",\"name\":\"db\"}");
+    CHECK(resolve(inst, long_key_text, &kind, why, sizeof why) == T_REFUSED && kind == KIND_INVALID &&
+              strcmp(why, BAD_REFERENCE_OBJECT_TEXT) == 0,
+          "a malformed escape after a long plain prefix is still checked: %u '%s'", kind, why);
     strcpy(long_key_text, "{\"name\":\"db\",\"");
     n = strlen(long_key_text);
     memset(long_key_text + n, 'k', 1100);
@@ -1270,7 +1409,7 @@ static void the_plain_byte_table_is_printable_ascii_but_quote_and_backslash(void
 /* The instance keeps exactly its settings, as given, and close wipes every byte of them. */
 static void the_instance_keeps_exactly_its_settings(void) {
     static char long_settings[6000];
-    size_t len, n;
+    size_t len, n, allocated;
     const uint8_t *mem;
     const void *inst;
     n = (size_t)snprintf(long_settings, sizeof long_settings, "{\"values\": {\"db\": \"");
@@ -1282,11 +1421,14 @@ static void the_instance_keeps_exactly_its_settings(void) {
     if (inst == 0) {
         return;
     }
+    /* Two names take a four-slot index (the smallest power of two over names + names / 2). */
+    allocated = allocated_for(inst);
+    CHECK(allocated == sizeof(struct instance) + 4 * 2 * sizeof(uint16_t) + strlen(long_settings),
+          "the instance holds four offsets, four decoded lengths and its settings: %zu bytes", allocated);
     mem = kept(inst, &len);
     CHECK(len == strlen(long_settings) && memcmp(mem, long_settings, len) == 0,
           "the instance holds its settings byte for byte");
-    close_instance(inst);
-    CHECK(last_close_wiped == 1, "close: every kept byte is zero before the free");
+    close_wiped(inst, allocated, "long settings");
 }
 
 static char many_names[8300];
@@ -1308,7 +1450,7 @@ static size_t many_names_text(size_t count, size_t again, int escaped) {
 
 static void a_name_given_twice_among_many_is_refused(void) {
     static const size_t again[] = { 0, 1, 7, 100, 333, 598 };
-    char why[256];
+    char why[256] = { 0 };
     size_t k;
     many_names_text(599, 599, 0);
     CHECK(validate(many_names, why, sizeof why), "599 distinct names validate: %s", why);
@@ -1353,7 +1495,7 @@ static void reference_refusals_keep_their_order(void) {
           "c secret reference names settings.name once (fail-closed)" },
         { "{\"x\": {\"name\": \"db\"}}", "missing or non-string `name` in secret reference settings" },
     };
-    char why[256];
+    char why[256] = { 0 };
     uint32_t kind;
     size_t k;
     const void *inst = open_instance("{\"values\": {\"db\": \"s3cr3t\"}}");
@@ -1394,13 +1536,15 @@ static void escaped_names_at_and_beyond_the_cap(void) {
         size_t units;
         const char *tail, *tail_raw;
     } cases[] = {
+        { "n", "n", 1022, "\\u00e9", "\xC3\xA9" },              /* long plain prefix */
+        { "n", "n", 1022, "\xC3\xA9", "\xC3\xA9" },
         { "\\u00e9", "\xC3\xA9", 512, "", "" },                 /* 1024 bytes */
         { "\\u20ac", "\xE2\x82\xAC", 341, "a", "a" },           /* 1024 bytes */
         { "\\u00e9", "\xC3\xA9", 512, "a", "a" },               /* 1025 bytes */
         { "\\u20ac", "\xE2\x82\xAC", 341, "\\u00e9", "\xC3\xA9" }, /* 1025: the cap splits the last */
     };
     static char settings[4096], reference[4096];
-    char why[256];
+    char why[256] = { 0 };
     uint32_t kind;
     size_t k;
     const void *small = open_instance("{\"values\": {\"db\": \"x\"}}");
@@ -1445,7 +1589,7 @@ static void a_full_instance_finds_every_name_and_no_other(void) {
     static const size_t counts[] = { 256, 512, 599 };
     static const char *const absent[] = { "{\"name\":\"n9999\"}", "{\"name\":\"absent\"}",
                                           "{\"name\":\"n\"}" };
-    char why[256], reference[64];
+    char why[256] = { 0 }, reference[64];
     uint32_t kind;
     size_t c, k;
     for (c = 0; c < sizeof counts / sizeof counts[0]; c++) {
@@ -1472,11 +1616,52 @@ static void a_full_instance_finds_every_name_and_no_other(void) {
     }
 }
 
+/* Settings with >1365 depth-1 members in <= 8192 bytes exercise the MAX_SLOTS clamp on sc_open's stack
+ * index without overflowing offsets[MAX_SLOTS]. */
+static void many_nested_members_clamp_slot_count(void) {
+    uint16_t offsets[MAX_SLOTS], lengths[MAX_SLOTS];
+    size_t slot_count = 0;
+    const char *why_direct;
+    char buf[8193];
+    size_t n, k;
+
+    /* 1629 empty-key entries under `"x"`: 6 + 1628*5 + 4 + 2 = 8152 <= 8192 bytes, ~3260 slots unclamped. */
+    n = (size_t)snprintf(buf, sizeof buf, "{\"x\":{");
+    for (k = 0; k < 1629; k++) {
+        memcpy(buf + n, k ? ",\"\":0" : "\"\":0", k ? 5 : 4);
+        n += k ? 5 : 4;
+    }
+    memcpy(buf + n, "}}", 3);
+    n += 2;
+    CHECK(n <= SETTINGS_CAP, "nested many-member payload fits cap: %zu", n);
+    why_direct = settings_refusal((const uint8_t *)buf, n, offsets, lengths, &slot_count);
+    CHECK(why_direct != 0 && strcmp(why_direct, ONLY_VALUES_TEXT) == 0 && slot_count == MAX_SLOTS,
+          "settings_refusal clamps slot_count=%zu <= MAX_SLOTS=%u (%s)", slot_count,
+          (unsigned)MAX_SLOTS, why_direct ? why_direct : "(null)");
+    refused_settings_everywhere(buf, ONLY_VALUES_TEXT);
+
+    /* Same 1629 entries under `"values"`: 11 + 1628*5 + 4 + 2 = 8157 <= 8192 bytes, hits EMPTY_NAME cleanly. */
+    n = (size_t)snprintf(buf, sizeof buf, "{\"values\":{");
+    for (k = 0; k < 1629; k++) {
+        memcpy(buf + n, k ? ",\"\":0" : "\"\":0", k ? 5 : 4);
+        n += k ? 5 : 4;
+    }
+    memcpy(buf + n, "}}", 3);
+    n += 2;
+    CHECK(n <= SETTINGS_CAP, "values many-member payload fits cap: %zu", n);
+    slot_count = 0;
+    why_direct = settings_refusal((const uint8_t *)buf, n, offsets, lengths, &slot_count);
+    CHECK(why_direct != 0 && strcmp(why_direct, EMPTY_NAME) == 0 && slot_count == MAX_SLOTS,
+          "values_refusal clamps slot_count=%zu <= MAX_SLOTS=%u (%s)", slot_count,
+          (unsigned)MAX_SLOTS, why_direct ? why_direct : "(null)");
+    refused_settings_everywhere(buf, EMPTY_NAME);
+}
+
 /* codeaudit round 1: describe, given a host that will not grow the answer, fails whole rather than answering a truncated describe. */
 static void describe_with_a_refusing_grow_fails_whole(void) {
     bb_raw_out o = t_out(BB_RAW_OUT_MIN);
     uint32_t status = 0, code = 0;
-    char why[256];
+    char why[256] = { 0 };
     bb_status s;
     T_SEEN.grows = 0;
     T_SEEN.grow_cap = 512;
@@ -1489,6 +1674,33 @@ static void describe_with_a_refusing_grow_fails_whole(void) {
           "describe over a refused grow is FAILED INTERNAL, one FAIL and no describe records: "
           "status %u '%s'",
           (unsigned)s, why);
+    t_free(&o);
+}
+
+/* A real open whose instance allocation fails is FAILED INTERNAL, 'open: out of memory': exactly one FAIL
+ * and no INSTANCE. A DRY_RUN open allocates nothing, so a pending failure leaves it untouched. */
+static void an_open_out_of_memory_fails_internal(void) {
+    static const char oom_settings[] = "{\"values\": {\"db\": \"pw\"}}";
+    bb_raw_out o = t_out(BB_RAW_OUT_MIN);
+    uint32_t status = 0, code = 0;
+    char why[256] = { 0 };
+    size_t allocs_before = plugin_alloc_calls;
+    bb_status s;
+    plugin_alloc_fail_next = 1;
+    s = t_open(plugin(), t_bytes(oom_settings), BB_OPEN_DRY_RUN, &o);
+    CHECK(s == BB_OK && o.len == 0 && plugin_alloc_calls == allocs_before && plugin_alloc_fail_next == 1,
+          "a DRY_RUN open allocates nothing: status %u, %zu allocations", (unsigned)s,
+          plugin_alloc_calls - allocs_before);
+    t_free(&o);
+    o = t_out(BB_RAW_OUT_MIN);
+    s = t_open(plugin(), t_bytes(oom_settings), 0, &o);
+    CHECK(plugin_alloc_calls == allocs_before + 1 && plugin_alloc_fail_next == 0,
+          "a real open asks for exactly one allocation: %zu", plugin_alloc_calls - allocs_before);
+    CHECK(s == BB_FAILED && t_fail(&o, &status, &code, why, sizeof why) && status == BB_FAILED &&
+              code == BB_F_INTERNAL && strcmp(why, "open: out of memory") == 0,
+          "an open out of memory is one FAIL, FAILED INTERNAL, and no INSTANCE: status %u code %u '%s'",
+          (unsigned)s, (unsigned)code, why);
+    plugin_alloc_fail_next = 0;
     t_free(&o);
 }
 
@@ -1507,6 +1719,7 @@ int main(void) {
     instance_settings_use_the_shared_grammar();
     reference_refusals_use_the_vault_grammar();
     resolve_refuses_empty_material_in_the_shared_words();
+    resolve_rejects_a_changed_decoded_length();
     prefix_and_escaped_names_resolve_their_own_material();
     names_at_and_beyond_the_existing_cap();
     settings_at_the_existing_cap_and_diagnostic_boundaries();
@@ -1532,7 +1745,9 @@ int main(void) {
     reference_refusals_keep_their_order();
     escaped_names_at_and_beyond_the_cap();
     a_full_instance_finds_every_name_and_no_other();
+    many_nested_members_clamp_slot_count();
     describe_with_a_refusing_grow_fails_whole();
+    an_open_out_of_memory_fails_internal();
     CHECK(T_SEEN.crypto_calls == 0 && T_SEEN.admits == 0 && T_SEEN.logs == 0,
           "the plugin calls no crypto, no kind service and no log: crypto %d service %d logs %d",
           T_SEEN.crypto_calls, T_SEEN.admits, T_SEEN.logs);
