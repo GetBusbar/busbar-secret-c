@@ -62,8 +62,8 @@ loads an unsigned tarball only under `plugins.trust.allow_untrusted: true`. That
 signed tarball from a publisher that no `plugins.trust.publishers` entry names. It never admits an
 unsigned or badly signed tarball that names a configured publisher. `busbar --list-plugins` lists the archives in `plugins.dir`
 with each one's trust status, judged before the native image is admitted. `busbar --validate`
-checks the configuration offline. The packaging guide on Busbar's `main` branch still calls the
-trust switch `allow_unsigned`, but Busbar 1.6.0 accepts only `allow_untrusted`.
+checks the configuration offline. Busbar 1.6.0 uses `allow_untrusted` (and still accepts
+`allow_unsigned` together with `allow_third_party`).
 
 ## Configuration
 
@@ -132,8 +132,9 @@ malformed JSON.
 ## Behavior
 
 - **`describe`** answers the methods mask (`resolve`), the settings schema (D_SCHEMA) and the
-  reference schema (D_REF_SCHEMA). Busbar's core judges every reference against the reference schema
-  before anything resolves. There is no D_SUGAR (no shorthand) and no D_ERRORS.
+  reference schema (D_REF_SCHEMA). Busbar's core stores the reference schema; malformed references
+  are refused by the plugin itself at resolve time. There is no D_SUGAR (no shorthand) and no
+  D_ERRORS.
 - **`open`** validates the settings and, unless it is a DRY_RUN, keeps one immutable copy of them
   with a hash index of the names, then answers one INSTANCE record. It has no `migrate` entry: there
   are no older formats to rewrite.
@@ -160,8 +161,8 @@ malformed JSON.
 - **Loading.** Plugins are off unless `plugins.enabled: true`, and Busbar loads a dropped-in plugin
   only if its signature verifies against a trusted publisher, or under `allow_untrusted`. This
   plugin's stamp says crypto `external`, so a Busbar build whose crypto backend admits no external
-  plugins (a FIPS build) refuses it (BUSBAR-6002) whatever `plugins.trust` says. See
-  [plugins.md](https://github.com/GetBusbar/busbar/blob/main/docs/plugins.md).
+  plugins (a FIPS build) refuses it (BUSBAR-6002) unless `plugins.trust.fips_strict: false` is set.
+  See [plugins.md](https://github.com/GetBusbar/busbar/blob/main/docs/plugins.md).
 
 Report vulnerabilities as described in [SECURITY.md](SECURITY.md).
 

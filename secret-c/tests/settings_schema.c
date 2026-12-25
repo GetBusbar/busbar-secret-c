@@ -476,6 +476,7 @@ static int self_check(void) {
     expect_marker(schema, "\"required\": [\n    \"values\"\n  ]");
     /* These lexical/byte limits cannot be expressed by standard JSON Schema character counts. */
     expect_marker(schema, "\"x-maxSettingsBytes\": 8192,");
+    expect_marker(schema, "\"x-maxJsonDepth\": 32,");
     expect_marker(schema, "\"x-maxUtf8Bytes\": 1024,\n        \"writeOnly\": true\n");
     if (!parse_schema_uint(schema, schema + schema_len, "\"x-maxSettingsBytes\":", &rules.max_settings_bytes) ||
         !parse_schema_uint(schema, schema + schema_len, "\"x-maxJsonDepth\":", &rules.max_json_depth) ||
@@ -483,6 +484,10 @@ static int self_check(void) {
         !parse_string_rules(schema, "\"additionalProperties\": {", &rules.val)) {
         failures++;
         fprintf(stderr, "FAIL schema: could not extract D_SCHEMA bounds\n");
+    } else {
+        CHECK(rules.max_json_depth == DEPTH_CAP,
+              "D_SCHEMA x-maxJsonDepth (%zu) must match DEPTH_CAP (%u)",
+              rules.max_json_depth, (unsigned)DEPTH_CAP);
     }
 
     ref_schema = record_text(BB_TAG_SECRET_D_REF_SCHEMA, &ref_schema_len);
@@ -504,6 +509,10 @@ static int self_check(void) {
         !parse_schema_uint(ref_schema, ref_schema + ref_schema_len, "\"x-maxJsonDepth\":", &rules.ref_max_depth)) {
         failures++;
         fprintf(stderr, "FAIL schema: could not extract D_REF_SCHEMA bounds\n");
+    } else {
+        CHECK(rules.ref_max_depth == DEPTH_CAP,
+              "D_REF_SCHEMA x-maxJsonDepth (%zu) must match DEPTH_CAP (%u)",
+              rules.ref_max_depth, (unsigned)DEPTH_CAP);
     }
 
     for (k = 0; k < sizeof cases_accepted / sizeof cases_accepted[0]; k++) {

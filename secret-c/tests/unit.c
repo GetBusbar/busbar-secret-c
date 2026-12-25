@@ -19,6 +19,7 @@
  */
 #define _POSIX_C_SOURCE 200809L
 #include "busbar_plugin.h"
+#include <pthread.h>
 #include <stdlib.h>
 
 /* The plugin's allocations: counted, the last one's block and size kept (so a close wipe is held to the
@@ -240,7 +241,7 @@ static void refused_settings_everywhere(const char *settings, const char *expect
 /* The value lands in the answer only: resolve performs no heap allocations, leaves no decoded copy
  * in the instance allocation, and close wipes the kept settings before freeing them. */
 static void a_resolve_leaves_no_copy_behind(void) {
-    const void *inst = open_instance("{\"values\": {\"db\": \"" CANARY "\"}}");
+    const void *inst = open_instance("{\"values\": {\"db\": \"ZEROIZE-CANARY-c-7f3e\"}}");
     const void *esc;
     size_t allocs_before, allocated;
     CHECK(inst != 0, "opens");
@@ -257,7 +258,7 @@ static void a_resolve_leaves_no_copy_behind(void) {
         close_wiped(inst, allocated, "plain settings");
     }
 
-    esc = open_instance("{\"values\": {\"db\": \"" ESCAPED_CANARY "\"}}");
+    esc = open_instance("{\"values\": {\"db\": \"\\u005aEROIZE-CANARY-c-7f3e\"}}");
     CHECK(esc != 0, "escaped canary opens");
     if (esc != 0) {
         allocated = allocated_for(esc);
@@ -596,6 +597,9 @@ static void a_surrogate_pair_decodes_to_utf8(void) {
           "an unpaired low surrogate is refused");
     CHECK(!validate("{\"values\": {\"e\": \"\\ud83d\\u0041\"}}", why, sizeof why),
           "a high surrogate followed by a non-surrogate is refused");
+    CHECK(!validate("{\"values\": {\"e\": \"\\ud800\\ue000\"}}", why, sizeof why) &&
+              strcmp(why, NOT_OBJECT_TEXT) == 0,
+          "a high surrogate followed by a code unit above 0xDFFF is refused: '%s'", why);
 }
 
 static void instance_settings_use_the_shared_grammar(void) {
@@ -840,20 +844,20 @@ static void refused_candidates_are_not_echoed_or_kept(void) {
         const char *settings;
         const char *why;
     } cases[] = {
-        { "{\"values\":{\"db\":\"" REJECTED_MATERIAL "\",\"api\":\"k\\u00e9y\",\"bad\":7}}",
+        { "{\"values\":{\"db\":\"REFUSED-CREDENTIAL-c-7f3e\",\"api\":\"k\\u00e9y\",\"bad\":7}}",
           "settings: every `values` entry must be a string" },
-        { "{\"values\":{\"db\":\"" REJECTED_MATERIAL "\",\"api\":\"k\\u00e9y\"},\"values\":{}}",
+        { "{\"values\":{\"db\":\"REFUSED-CREDENTIAL-c-7f3e\",\"api\":\"k\\u00e9y\"},\"values\":{}}",
           "settings: `values` is given more than once" },
-        { "{\"values\":{\"db\":\"" REJECTED_MATERIAL "\",\"api\":\"k\\u00e9y\",\"db\":\"other\"}}",
+        { "{\"values\":{\"db\":\"REFUSED-CREDENTIAL-c-7f3e\",\"api\":\"k\\u00e9y\",\"db\":\"other\"}}",
           "settings: a `values` name is given more than once" },
-        { "{\"values\":{\"db\":\"" REJECTED_MATERIAL "\",\"api\":\"k\\u00e9y\",\"empty\":\"\"}}",
+        { "{\"values\":{\"db\":\"REFUSED-CREDENTIAL-c-7f3e\",\"api\":\"k\\u00e9y\",\"empty\":\"\"}}",
           "settings: a `values` entry is EMPTY; a secret must be non-empty (fail-closed)" },
-        { "{\"values\":{\"db\":\"" REJECTED_MATERIAL "\",\"api\":\"k\\u00e9y\"},\"extra\":{}}",
+        { "{\"values\":{\"db\":\"REFUSED-CREDENTIAL-c-7f3e\",\"api\":\"k\\u00e9y\"},\"extra\":{}}",
           "settings: `values` is the only setting" },
     };
     static const char *const spellings[] = { REJECTED_MATERIAL, "REFUSED-CREDENTIAL", "k\\u00e9y",
                                              "k\xC3\xA9y" };
-    static const uint8_t planted[] = "before " REJECTED_MATERIAL " after";
+    static const uint8_t planted[] = "before REFUSED-CREDENTIAL-c-7f3e after";
     size_t k, j;
     uint32_t flags;
     CHECK(t_contains(planted, sizeof planted - 1, REJECTED_MATERIAL),
@@ -985,6 +989,8 @@ static void raw_bytes_must_be_utf8(void) {
         "\xF5\x80\x80\x80", "\xF8\x88\x80\x80\x80", "a\xC3(b",
         /* codeaudit round 1: overlong three- and four-byte forms at the E0 and F0 minimums. */
         "\xE0\x9F\xBF", "\xF0\x8F\xBF\xBF",
+        /* invalid third or fourth UTF-8 continuation bytes with a valid closing quote. */
+        "\xE2\x82\x41", "\xE2\x82\xC0", "\xF0\x90\x41\x80", "\xF0\x90\x80\x41", "\xF0\x90\x80\xC0",
     };
     static const char *const served[] = {
         "\xC3\xA9", "\xE2\x82\xAC", "\xED\x9F\xBF", "\xEE\x80\x80", "\xEF\xBF\xBF",
@@ -1704,6 +1710,78 @@ static void an_open_out_of_memory_fails_internal(void) {
     t_free(&o);
 }
 
+struct concurrent_worker {
+    const void *inst;
+    const char *ref_json;
+    const char *want;
+    size_t want_len;
+    int iterations;
+    int ok;
+};
+
+static void *concurrent_resolve_worker(void *arg) {
+    struct concurrent_worker *w = (struct concurrent_worker *)arg;
+    bb_bytes req = t_config_request(t_bytes(w->ref_json));
+    int i;
+    w->ok = 1;
+    for (i = 0; i < w->iterations; i++) {
+        bb_raw_out o = t_out(BB_RAW_OUT_MIN);
+        const uint8_t *body = NULL;
+        uint32_t blen = 0;
+        bb_status s = t_resolve(vt(), w->inst, req, &o);
+        if (s != BB_OK || t_records(&o) != 1 ||
+            !t_only(&o, BB_TAG_SECRET_VALUE, &body, &blen) || blen != w->want_len ||
+            memcmp(body, w->want, w->want_len) != 0) {
+            w->ok = 0;
+            t_free(&o);
+            break;
+        }
+        t_free(&o);
+    }
+    t_drop_request(req);
+    return NULL;
+}
+
+static void concurrent_resolves_do_not_interfere(void) {
+    static const char *const refs[4] = {
+        "{\"name\":\"k0\"}", "{\"name\":\"k1\"}", "{\"name\":\"k2\"}", "{\"name\":\"k3\"}",
+    };
+    static const char *const wants[4] = {
+        "secret-alpha-0000", "secret-bravo-1111", "secret-charlie-2222", "secret-delta-3333",
+    };
+    const void *inst = open_instance(
+        "{\"values\":{\"k0\":\"secret-alpha-0000\",\"k1\":\"secret-bravo-1111\","
+        "\"k2\":\"secret-charlie-2222\",\"k3\":\"secret-delta-3333\"}}");
+    pthread_t threads[4];
+    struct concurrent_worker workers[4];
+    int started[4] = { 0 };
+    size_t k;
+    CHECK(inst != 0, "opens for concurrent resolves");
+    if (inst == 0) {
+        return;
+    }
+    for (k = 0; k < 4; k++) {
+        workers[k].inst = inst;
+        workers[k].ref_json = refs[k];
+        workers[k].want = wants[k];
+        workers[k].want_len = strlen(wants[k]);
+        workers[k].iterations = 2000;
+        workers[k].ok = 0;
+        if (pthread_create(&threads[k], NULL, concurrent_resolve_worker, &workers[k]) == 0) {
+            started[k] = 1;
+        } else {
+            CHECK(0, "creates worker thread %zu", k);
+        }
+    }
+    for (k = 0; k < 4; k++) {
+        if (started[k]) {
+            CHECK(pthread_join(threads[k], NULL) == 0, "joins worker thread %zu", k);
+            CHECK(workers[k].ok, "worker thread %zu resolved its own secret on every iteration", k);
+        }
+    }
+    close_instance(inst);
+}
+
 int main(void) {
     a_resolve_leaves_no_copy_behind();
     a_value_over_the_first_buffer_grows_the_answer();
@@ -1748,6 +1826,7 @@ int main(void) {
     many_nested_members_clamp_slot_count();
     describe_with_a_refusing_grow_fails_whole();
     an_open_out_of_memory_fails_internal();
+    concurrent_resolves_do_not_interfere();
     CHECK(T_SEEN.crypto_calls == 0 && T_SEEN.admits == 0 && T_SEEN.logs == 0,
           "the plugin calls no crypto, no kind service and no log: crypto %d service %d logs %d",
           T_SEEN.crypto_calls, T_SEEN.admits, T_SEEN.logs);

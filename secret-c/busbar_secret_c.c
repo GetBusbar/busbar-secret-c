@@ -28,12 +28,6 @@
 #include <TargetConditionals.h>
 #endif
 
-#if defined(_WIN32)
-#define PLUGIN_EXPORT __declspec(dllexport)
-#else
-#define PLUGIN_EXPORT __attribute__((visibility("default")))
-#endif
-
 #define TEXT_(x) #x
 #define TEXT(x) TEXT_(x)
 /* The length of a string literal or char array; a pointer does not compile (negative bit-field). */
@@ -48,15 +42,21 @@
 
 /* The stamp's target, from the closed table of ABI-1.6.0 §2.3.2 (the header carries none): one of the
  * five canonical <arch>-<os>-<env> spellings the loader composes for itself, else no build at all. */
-#if defined(__x86_64__) && defined(__linux__) && defined(__GLIBC__) && !defined(__UCLIBC__)
+#if defined(__x86_64__) && defined(__LP64__) && defined(__linux__) && defined(__GLIBC__) &&        \
+    !defined(__UCLIBC__) && defined(__BYTE_ORDER__) &&                                             \
+    __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
 #define STAMP_TARGET "x86_64-linux-gnu"
-#elif defined(__aarch64__) && defined(__linux__) && defined(__GLIBC__) && !defined(__UCLIBC__)
+#elif defined(__aarch64__) && defined(__LP64__) && defined(__linux__) && defined(__GLIBC__) &&     \
+    !defined(__UCLIBC__) && defined(__BYTE_ORDER__) &&                                             \
+    __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
 #define STAMP_TARGET "aarch64-linux-gnu"
-#elif defined(__x86_64__) && defined(__APPLE__) && defined(__MACH__) && defined(TARGET_OS_OSX) &&   \
-    TARGET_OS_OSX
+#elif defined(__x86_64__) && defined(__LP64__) && defined(__APPLE__) && defined(__MACH__) &&       \
+    defined(TARGET_OS_OSX) && TARGET_OS_OSX && defined(__BYTE_ORDER__) &&                          \
+    __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
 #define STAMP_TARGET "x86_64-macos-none"
-#elif defined(__aarch64__) && defined(__APPLE__) && defined(__MACH__) && defined(TARGET_OS_OSX) &&  \
-    TARGET_OS_OSX
+#elif defined(__aarch64__) && defined(__LP64__) && defined(__APPLE__) && defined(__MACH__) &&      \
+    defined(TARGET_OS_OSX) && TARGET_OS_OSX && defined(__BYTE_ORDER__) &&                          \
+    __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
 #define STAMP_TARGET "aarch64-macos-none"
 #elif defined(_WIN64) && defined(_M_X64) && defined(_MSC_VER) && defined(__clang__)
 #define STAMP_TARGET "x86_64-windows-msvc"
@@ -1103,7 +1103,11 @@ static const bb_plugin PLUGIN = {
 };
 
 /* The one exported symbol (§7.1). */
-PLUGIN_EXPORT const bb_plugin *busbar_plugin(void);
-PLUGIN_EXPORT const bb_plugin *busbar_plugin(void) {
+#if defined(_WIN32)
+__declspec(dllexport) const bb_plugin *busbar_plugin(void);
+#else
+const bb_plugin *busbar_plugin(void) __attribute__((visibility("default")));
+#endif
+const bb_plugin *busbar_plugin(void) {
     return &PLUGIN;
 }
